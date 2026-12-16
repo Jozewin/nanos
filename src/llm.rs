@@ -399,7 +399,7 @@ impl LlmEngine {
                         }
                         if (repeat_penalty - 1.0).abs() >= 0.005 {
                             sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::penalties(
-                                64,
+                                if req.json { 64 } else { 192 },
                                 repeat_penalty,
                                 0.0,
                                 0.0,
