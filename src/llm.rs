@@ -15,6 +15,7 @@ pub struct LlmInferenceOptions {
     pub temperature: Option<f32>,
     pub repeat_penalty: Option<f32>,
     pub clear_kv: bool,
+    pub preserve_shared_prefix: bool,
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -192,6 +193,20 @@ impl LlmEngine {
                         if gpu_layers > 0 { "enabled" } else { "cpu-standard" }
                     );
 
+                    // Touch mmap'd weight tensors once at startup so the first user query skips disk page faults.
+                    if let Ok(warm_tokens) =
+                        model.str_to_token("hi", llama_cpp_2::model::AddBos::Always)
+                    {
+                        if let Some(&first_tok) = warm_tokens.first() {
+                            batch.clear();
+                            if batch.add(first_tok, 0, &[0], false).is_ok() {
+                                let _ = ctx.decode(&mut batch);
+                            }
+                            batch.clear();
+                            ctx.clear_kv_cache();
+                        }
+                    }
+
                     for req in rx {
                         let is_cancelled = || {
                             req.options
@@ -284,8 +299,9 @@ impl LlmEngine {
                             .take(tokens.len().saturating_sub(1))
                             .take_while(|(a, b)| a == b)
                             .count();
+                        let force_full_clear = req.options.clear_kv && !req.options.preserve_shared_prefix;
                         let reset_kv = should_reset_kv_cache(
-                            req.options.clear_kv,
+                            force_full_clear,
                             last_generation_aborted,
                             last_was_json,
                             req.json,
@@ -381,15 +397,17 @@ impl LlmEngine {
                             .expect("Static JSON proposal grammar must be valid");
                             sampler_chain.push(grammar);
                         }
-                        sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::penalties(
-                            if req.json { 64 } else { 128 },
-                            repeat_penalty,
-                            0.0,
-                            0.0,
-                        ));
+                        if (repeat_penalty - 1.0).abs() >= 0.005 {
+                            sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::penalties(
+                                64,
+                                repeat_penalty,
+                                0.0,
+                                0.0,
+                            ));
+                        }
                         if temp > 0.01 {
-                            sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::top_k(40));
-                            sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::top_p(0.92, 1));
+                            sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::top_k(32));
+                            sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::top_p(0.90, 1));
                             sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::temp(temp));
                             sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::dist(seed));
                         } else {
@@ -1200,10 +1218,13 @@ fn select_cpu_threads(
         let clamped = forced.max(1);
         return (clamped, clamped);
     }
+    let logical = (logical_cpus.max(1)) as i32;
     if gpu_layers > 0 {
+        if gpu_layers < 28 {
+            return ((logical / 2).clamp(2, 4), logical.clamp(4, 8));
+        }
         return (2, 2);
     }
-    let logical = (logical_cpus.max(1)) as i32;
     let decode = if logical <= 4 {
         logical
     } else {
@@ -1229,7 +1250,7 @@ fn should_reset_kv_cache(
     force_clear
         || prev_aborted
         || prev_json != next_json
-        || turns_since_reset >= 4
+        || turns_since_reset >= 8
         || common_prefix < 256
         || common_prefix >= next_prompt_len
 }
@@ -1310,6 +1331,7 @@ mod generation_budget_tests {
         assert_eq!(select_cpu_threads(0, 8, None), (4, 8));
         assert_eq!(select_cpu_threads(0, 12, None), (6, 8));
         assert_eq!(select_cpu_threads(0, 16, None), (8, 8));
+        assert_eq!(select_cpu_threads(14, 12, None), (4, 8));
         assert_eq!(select_cpu_threads(99, 12, None), (2, 2));
         assert_eq!(select_cpu_threads(0, 12, Some(5)), (5, 5));
     }
@@ -1317,13 +1339,13 @@ mod generation_budget_tests {
     #[test]
     fn kv_cache_resets_on_abort_mode_switch_drift_or_turn_threshold() {
         assert!(!should_reset_kv_cache(false, false, false, false, 300, 500, 0));
-        assert!(!should_reset_kv_cache(false, false, false, false, 300, 500, 3));
+        assert!(!should_reset_kv_cache(false, false, false, false, 300, 500, 7));
         assert!(should_reset_kv_cache(true, false, false, false, 300, 500, 1));
         assert!(should_reset_kv_cache(false, true, false, false, 300, 500, 1));
         assert!(should_reset_kv_cache(false, false, false, true, 300, 500, 1));
         assert!(should_reset_kv_cache(false, false, false, false, 120, 500, 1));
         assert!(should_reset_kv_cache(false, false, false, false, 500, 500, 1));
-        assert!(should_reset_kv_cache(false, false, false, false, 300, 500, 4));
+        assert!(should_reset_kv_cache(false, false, false, false, 300, 500, 8));
     }
 }
 

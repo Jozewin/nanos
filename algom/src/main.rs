@@ -27,13 +27,14 @@ use std::{
 use tokio::sync::{Semaphore, mpsc};
 use tower_http::cors::CorsLayer;
 
-const MODEL: &str = "qwen2.5-coder:1.5b";
-#[cfg(target_os = "macos")]
-const CONTEXT_WINDOW: u32 = 16384;
-#[cfg(not(target_os = "macos"))]
-const CONTEXT_WINDOW: u32 = 8192;
+const MODEL_STANDARD: &str = "qwen2.5-coder:1.5b";
+const MODEL_FAST: &str = "qwen2.5-coder:0.5b";
+const FILE_STANDARD: &str = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
+const FILE_FAST: &str = "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf";
+
 struct AppState {
     engine: LlmEngine,
+    active_model: &'static str,
     slot: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
 }
@@ -79,25 +80,107 @@ fn is_unload_keep_alive(val: &Option<serde_json::Value>) -> bool {
     }
 }
 
-async fn tags() -> Json<serde_json::Value> {
-    Json(json!({"models": [{"name": MODEL}]}))
+fn is_supported_model_name(name: &str) -> bool {
+    name == MODEL_STANDARD || name == MODEL_FAST
+}
+
+fn detect_total_ram_mib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb / 1024);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let bytes: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+        Some(bytes / (1024 * 1024))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+fn resolve_context_window(is_macos: bool, env_ctx: Option<u32>, total_ram_mib: Option<u64>) -> u32 {
+    if let Some(ctx) = env_ctx {
+        return ctx.clamp(2048, 16384);
+    }
+    if total_ram_mib.is_some_and(|mib| mib > 0 && mib <= 6144) {
+        return 4096;
+    }
+    if is_macos { 8192 } else { 6144 }
+}
+
+fn default_model_dir() -> PathBuf {
+    env::var_os("NANOS_MODEL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            env::var_os("HOME")
+                .or_else(|| env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".nanos")
+                .join("models")
+        })
+}
+
+fn resolve_model_selection(arg1: Option<String>, fast_env: bool, model_dir: &Path) -> (PathBuf, &'static str) {
+    if let Some(arg) = arg1.filter(|a| !a.starts_with("--")) {
+        let p = PathBuf::from(&arg);
+        let is_fast = arg.to_ascii_lowercase().contains("0.5b");
+        return (p, if is_fast { MODEL_FAST } else { MODEL_STANDARD });
+    }
+    let prefer_fast = fast_env || env::args().any(|a| a == "--fast");
+    let standard_path = model_dir.join(FILE_STANDARD);
+    let fast_path = model_dir.join(FILE_FAST);
+    if prefer_fast {
+        if fast_path.is_file() {
+            return (fast_path, MODEL_FAST);
+        }
+        return (standard_path, MODEL_STANDARD);
+    }
+    if standard_path.is_file() {
+        (standard_path, MODEL_STANDARD)
+    } else if fast_path.is_file() {
+        (fast_path, MODEL_FAST)
+    } else {
+        (standard_path, MODEL_STANDARD)
+    }
+}
+
+async fn tags(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(json!({"models": [{"name": state.active_model}]}))
 }
 
 async fn reset_context(State(state): State<Arc<AppState>>) -> Response {
     let Ok(permit) = state.slot.clone().acquire_owned().await else {
         return (StatusCode::SERVICE_UNAVAILABLE, "Model is unavailable").into_response();
     };
+    let active_model = state.active_model;
     let engine = state.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ = engine.engine.reset_kv_cache();
     })
     .await;
-    Json(json!({"model": MODEL, "done": true, "done_reason": "unload", "status": "cleared"})).into_response()
+    Json(json!({"model": active_model, "done": true, "done_reason": "unload", "status": "cleared"})).into_response()
 }
 
 async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Response {
-    if body.model != MODEL
+    if !is_supported_model_name(&body.model)
         || body.messages.len() > 100
         || body.messages.iter().any(|m| {
             m.content.len() > 100_000 || !["system", "user", "assistant"].contains(&m.role.as_str())
@@ -105,6 +188,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
     {
         return (StatusCode::BAD_REQUEST, "Invalid model or messages").into_response();
     }
+    let active_model = state.active_model;
     if is_unload_keep_alive(&body.keep_alive) || body.messages.is_empty() {
         let Ok(permit) = state.slot.clone().acquire_owned().await else {
             return (StatusCode::SERVICE_UNAVAILABLE, "Model is unavailable").into_response();
@@ -116,7 +200,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         })
         .await;
         return Json(json!({
-            "model": MODEL,
+            "model": active_model,
             "message": {"role": "assistant", "content": ""},
             "done": true,
             "done_reason": "unload"
@@ -138,7 +222,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         ));
     }
     if body.format.is_some() {
-        prompt.push_str("<|im_start|>user\nReturn valid JSON now with keys \"code\" (complete function signature and full body) and \"explanation\" (one concise paragraph). Do not output a stub.\n<|im_end|>\n");
+        prompt.push_str("<|im_start|>user\nReturn valid JSON now with keys \"code\" (complete function signature and full body) and \"explanation\" (one concise sentence). Do not output a stub.\n<|im_end|>\n");
     }
     prompt.push_str("<|im_start|>assistant\n");
     let engine = state.clone();
@@ -158,6 +242,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
             .as_ref()
             .and_then(|o| o.reset_context)
             .unwrap_or(false),
+        preserve_shared_prefix: true,
         cancel: Some(cancel_flag.clone()),
     };
 
@@ -169,7 +254,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
             while let Ok(piece) = std_rx.recv() {
                 let line = format!(
                     "{}\n",
-                    json!({"model": MODEL, "message": {"role": "assistant", "content": piece}, "done": false})
+                    json!({"model": active_model, "message": {"role": "assistant", "content": piece}, "done": false})
                 );
                 if forward_tx.send(line).is_err() {
                     break;
@@ -190,7 +275,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
                 Ok(reply) if reply.stop_reason != "error" && reply.stop_reason != "cancelled" => {
                     let done_line = format!(
                         "{}\n",
-                        json!({"model": MODEL, "message": {"role": "assistant", "content": ""}, "done": true, "done_reason": reply.stop_reason, "eval_count": reply.gen_tokens, "prompt_eval_count": reply.prompt_tokens})
+                        json!({"model": active_model, "message": {"role": "assistant", "content": ""}, "done": true, "done_reason": reply.stop_reason, "eval_count": reply.gen_tokens, "prompt_eval_count": reply.prompt_tokens})
                     );
                     let _ = tx.send(done_line);
                 }
@@ -231,7 +316,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
                     .into_response();
             }
             let reason = reply.stop_reason;
-            let response = json!({"model": MODEL, "message": {"role": "assistant", "content": reply.response}, "done": true, "done_reason": reason, "eval_count": reply.gen_tokens, "prompt_eval_count": reply.prompt_tokens});
+            let response = json!({"model": active_model, "message": {"role": "assistant", "content": reply.response}, "done": true, "done_reason": reason, "eval_count": reply.gen_tokens, "prompt_eval_count": reply.prompt_tokens});
             if body.stream {
                 (
                     [(header::CONTENT_TYPE, "application/x-ndjson")],
@@ -260,23 +345,23 @@ async fn allow_private_network(req: Request<Body>, next: Next) -> Response {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let model_path = env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| {
-        let directory = env::var_os("NANOS_MODEL_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                env::var_os("HOME")
-                    .or_else(|| env::var_os("USERPROFILE"))
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".nanos")
-                    .join("models")
-            });
-        directory.join("qwen2.5-coder-1.5b-instruct-q4_k_m.gguf")
-    });
-    anyhow::ensure!(Path::new(&model_path).is_file(), "Model file not found");
+    let model_dir = default_model_dir();
+    let fast_env = env::var("ALGO_M_FAST")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || env::var("ALGO_M_MODEL")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("fast") || v.contains("0.5b"));
+    let (model_path, active_model) = resolve_model_selection(env::args().nth(1), fast_env, &model_dir);
+    anyhow::ensure!(Path::new(&model_path).is_file(), "Model file not found: {}", model_path.display());
+    let env_ctx = env::var("ALGO_M_CTX")
+        .or_else(|_| env::var("NANOS_CTX_SIZE"))
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok());
+    let context_window = resolve_context_window(cfg!(target_os = "macos"), env_ctx, detect_total_ram_mib());
     let engine = LlmEngine::new(&ModelConfig {
         path: Some(model_path.to_string_lossy().into_owned()),
-        context_window: CONTEXT_WINDOW,
+        context_window,
         provider: Some("nanos-llama".into()),
         api_url: None,
         api_key: None,
@@ -307,18 +392,27 @@ async fn main() -> anyhow::Result<()> {
         .layer(middleware::from_fn(allow_private_network))
         .with_state(Arc::new(AppState {
             engine,
+            active_model,
             slot: Arc::new(Semaphore::new(1)),
             waiting: Arc::new(Semaphore::new(4)),
         }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:11435").await?;
-    println!("Experimental nanos bridge listening on http://127.0.0.1:11435");
+    let port: u16 = env::var("ALGO_M_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&p| p >= 1024)
+        .unwrap_or(11435);
+    let bind_addr = format!("127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    println!(
+        "Experimental nanos bridge listening on http://{bind_addr} (model={active_model}, ctx={context_window})"
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_unload_keep_alive;
+    use super::{is_supported_model_name, is_unload_keep_alive, resolve_context_window};
     use serde_json::json;
 
     #[test]
@@ -331,5 +425,21 @@ mod tests {
         assert!(!is_unload_keep_alive(&Some(json!("15m"))));
         assert!(!is_unload_keep_alive(&Some(json!(5))));
         assert!(!is_unload_keep_alive(&None));
+    }
+
+    #[test]
+    fn adapts_context_window_for_low_ram_college_pcs() {
+        assert_eq!(resolve_context_window(false, None, Some(4096)), 4096);
+        assert_eq!(resolve_context_window(false, None, Some(8192)), 6144);
+        assert_eq!(resolve_context_window(false, None, None), 6144);
+        assert_eq!(resolve_context_window(true, None, Some(16384)), 8192);
+        assert_eq!(resolve_context_window(false, Some(3072), Some(4096)), 3072);
+    }
+
+    #[test]
+    fn accepts_standard_and_fast_models() {
+        assert!(is_supported_model_name("qwen2.5-coder:1.5b"));
+        assert!(is_supported_model_name("qwen2.5-coder:0.5b"));
+        assert!(!is_supported_model_name("llama3:8b"));
     }
 }

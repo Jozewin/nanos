@@ -22,6 +22,16 @@ class InstallModelTests(unittest.TestCase):
                 self.assertEqual(installer.main(), 0)
                 self.assertEqual(installer.main(), 0)
                 self.assertEqual((root / "models" / installer.FILE_NAME).read_bytes(), source.read_bytes())
+    def test_fast_profile_imports_and_verifies(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "fast.gguf"
+            source.write_bytes(b"GGUFfast-model")
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            with patch.object(installer, "FAST_VALID_SHA256", {digest}), patch.object(sys, "argv", ["install_model.py", "--fast", "--from-file", str(source), "--model-dir", str(root / "models")]):
+                self.assertEqual(installer.main(), 0)
+                self.assertEqual((root / "models" / installer.FAST_FILE_NAME).read_bytes(), source.read_bytes())
+
     def test_invalid_copy_is_removed(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
