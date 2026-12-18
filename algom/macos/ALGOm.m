@@ -3,9 +3,9 @@
 
 static NSString * const QwenModelName = @"qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
 static NSString * const QwenModelURL = @"https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
-static NSString * const Lfm3ModelName = @"LFM3-1.7B-Q4_K_M.gguf";
-static NSString * const Lfm3ModelURL = @"https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf";
-static NSString * const Lfm3ModelSHA = @"3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4";
+static NSString * const Lfm3ModelName = @"LFM3-1.7B-QAD-Q4_0.gguf";
+static NSString * const Lfm3ModelURL = @"https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-QAD-Q4_0.gguf";
+static NSString * const Lfm3ModelSHA = @"43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452";
 
 @interface Controller : NSObject <NSApplicationDelegate, NSURLSessionDownloadDelegate>
 @property (nonatomic, strong) NSWindow *window;

@@ -32,8 +32,21 @@ const MODEL_STANDARD: &str = "qwen2.5-coder:1.5b";
 const MODEL_LFM3: &str = "lfm3";
 const MODEL_FAST: &str = "qwen2.5-coder:0.5b";
 const FILE_STANDARD: &str = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
-const FILE_LFM3: &str = "LFM3-1.7B-Q4_K_M.gguf";
+const FILE_LFM3: &str = "LFM3-1.7B-QAD-Q4_0.gguf";
+const FILE_LFM3_FALLBACK: &str = "LFM3-1.7B-Q4_K_M.gguf";
 const FILE_FAST: &str = "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf";
+
+fn resolve_lfm3_model_path(model_dir: &Path) -> Option<PathBuf> {
+    let qad = model_dir.join(FILE_LFM3);
+    if qad.is_file() {
+        return Some(qad);
+    }
+    let q4km = model_dir.join(FILE_LFM3_FALLBACK);
+    if q4km.is_file() {
+        return Some(q4km);
+    }
+    None
+}
 const LFM3_SERVER_URL: &str = "http://127.0.0.1:11436/v1/chat/completions";
 
 fn lfm3_http_agent() -> &'static ureq::Agent {
@@ -83,12 +96,14 @@ fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::
     {
         return Ok(());
     }
-    let model_path = model_dir.join(FILE_LFM3);
-    anyhow::ensure!(
-        model_path.is_file(),
-        "LFM3 model file not found: {}",
-        model_path.display()
-    );
+    let model_path = resolve_lfm3_model_path(model_dir).ok_or_else(|| {
+        anyhow::anyhow!(
+            "LFM3 model file not found in {} (expected {} or {})",
+            model_dir.display(),
+            FILE_LFM3,
+            FILE_LFM3_FALLBACK
+        )
+    })?;
     let bin = find_llama_server_bin().ok_or_else(|| {
         anyhow::anyhow!("llama-server binary not found in ~/.nanos/llama-cpp (required for lfm3)")
     })?;
@@ -348,12 +363,12 @@ fn model_file_for_name(name: &str) -> Option<(&'static str, &'static str)> {
 
 fn list_installed_models(model_dir: &Path, active_model: &'static str) -> Vec<&'static str> {
     let mut models = vec![active_model];
-    for (name, file) in [
-        (MODEL_STANDARD, FILE_STANDARD),
-        (MODEL_LFM3, FILE_LFM3),
-        (MODEL_FAST, FILE_FAST),
+    for (name, installed) in [
+        (MODEL_STANDARD, model_dir.join(FILE_STANDARD).is_file()),
+        (MODEL_LFM3, resolve_lfm3_model_path(model_dir).is_some()),
+        (MODEL_FAST, model_dir.join(FILE_FAST).is_file()),
     ] {
-        if name != active_model && model_dir.join(file).is_file() {
+        if name != active_model && installed {
             models.push(name);
         }
     }
@@ -479,7 +494,7 @@ fn resolve_model_selection(arg1: Option<String>, model_env: Option<String>, fast
             .as_deref()
             .is_some_and(|v| v.eq_ignore_ascii_case("fast") || v.contains("0.5b"));
     let standard_path = model_dir.join(FILE_STANDARD);
-    let lfm3_path = model_dir.join(FILE_LFM3);
+    let lfm3_path = resolve_lfm3_model_path(model_dir).unwrap_or_else(|| model_dir.join(FILE_LFM3));
     let fast_path = model_dir.join(FILE_FAST);
     if prefer_lfm3 {
         if lfm3_path.is_file() {
@@ -524,8 +539,12 @@ async fn set_model(
     let Some((target_name, target_file)) = model_file_for_name(body.model.trim()) else {
         return (StatusCode::BAD_REQUEST, "Unsupported model").into_response();
     };
-    let target_path = state.model_dir.join(target_file);
-    if !target_path.is_file() {
+    let is_installed = if target_name == MODEL_LFM3 {
+        resolve_lfm3_model_path(&state.model_dir).is_some()
+    } else {
+        state.model_dir.join(target_file).is_file()
+    };
+    if !is_installed {
         return (
             StatusCode::NOT_FOUND,
             format!("Model file not installed: {target_file}"),
