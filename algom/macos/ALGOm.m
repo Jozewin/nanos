@@ -1,11 +1,15 @@
 #import <Cocoa/Cocoa.h>
 #import <CommonCrypto/CommonDigest.h>
 
-static NSString * const ModelName = @"qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
-static NSString * const ModelURL = @"https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
+static NSString * const QwenModelName = @"qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
+static NSString * const QwenModelURL = @"https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
+static NSString * const Lfm3ModelName = @"LFM3-1.7B-Q4_K_M.gguf";
+static NSString * const Lfm3ModelURL = @"https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-Q4_K_M.gguf";
+static NSString * const Lfm3ModelSHA = @"3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4";
 
 @interface Controller : NSObject <NSApplicationDelegate, NSURLSessionDownloadDelegate>
 @property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, strong) NSPopUpButton *modelSelector;
 @property (nonatomic, strong) NSTextField *status;
 @property (nonatomic, strong) NSTextField *detail;
 @property (nonatomic, strong) NSProgressIndicator *progress;
@@ -20,8 +24,12 @@ static NSString * const ModelURL = @"https://huggingface.co/Qwen/Qwen2.5-Coder-1
 @end
 
 @implementation Controller
+- (BOOL)isLfm3Selected { return self.modelSelector && self.modelSelector.indexOfSelectedItem == 1; }
+- (NSString *)selectedModelName { return [self isLfm3Selected] ? Lfm3ModelName : QwenModelName; }
+- (NSString *)selectedModelURL { return [self isLfm3Selected] ? Lfm3ModelURL : QwenModelURL; }
+- (NSString *)selectedModelLabel { return [self isLfm3Selected] ? @"Liquid AI LFM3 1.7B" : @"Qwen 2.5 Coder 1.5B"; }
 - (NSString *)modelDirectory { return [NSHomeDirectory() stringByAppendingPathComponent:@".nanos/models"]; }
-- (NSString *)modelPath { return [[self modelDirectory] stringByAppendingPathComponent:ModelName]; }
+- (NSString *)modelPath { return [[self modelDirectory] stringByAppendingPathComponent:[self selectedModelName]]; }
 - (NSTextField *)label:(NSString *)text y:(CGFloat)y size:(CGFloat)size bold:(BOOL)bold {
     NSTextField *field = [NSTextField labelWithString:text];
     field.frame = NSMakeRect(32, y, 456, 40);
@@ -53,8 +61,16 @@ static NSString * const ModelURL = @"https://huggingface.co/Qwen/Qwen2.5-Coder-1
     NSTextField *subtitle = [self label:@"Your local AI model runner" y:234 size:13 bold:NO];
     subtitle.frame = NSMakeRect(logo ? 82 : 32, 234, 406, 40);
     subtitle.textColor = NSColor.secondaryLabelColor;
-    self.status = [self label:@"Checking model..." y:179 size:16 bold:YES];
-    self.detail = [self label:@"The model stays on this computer." y:137 size:12 bold:NO];
+    self.modelSelector = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(32, 206, 456, 26) pullsDown:NO];
+    [self.modelSelector addItemsWithTitles:@[
+        @"Qwen 2.5 Coder 1.5B (qwen2.5-coder:1.5b)",
+        @"Liquid AI LFM3 1.7B (lfm3)"
+    ]];
+    self.modelSelector.target = self;
+    self.modelSelector.action = @selector(modelChanged:);
+    [self.window.contentView addSubview:self.modelSelector];
+    self.status = [self label:@"Checking model..." y:164 size:16 bold:YES];
+    self.detail = [self label:@"The model stays on this computer." y:126 size:12 bold:NO];
     self.detail.textColor = NSColor.secondaryLabelColor;
     self.detail.maximumNumberOfLines = 2;
     self.progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(32, 118, 456, 8)];
@@ -79,11 +95,16 @@ static NSString * const ModelURL = @"https://huggingface.co/Qwen/Qwen2.5-Coder-1
     if (self.server.isRunning) [self.server terminate];
 }
 - (void)updateButtons {
+    self.modelSelector.enabled = !self.server && !self.downloading;
     self.startButton.enabled = self.modelReady && !self.server && !self.downloading;
     self.stopButton.enabled = self.server != nil;
     self.downloadButton.enabled = !self.modelReady && !self.server && !self.downloading;
 }
-- (BOOL)verifyModel:(NSString *)path {
+- (void)modelChanged:(id)sender {
+    if (self.server || self.downloading) return;
+    [self checkModel];
+}
+- (BOOL)verifyModel:(NSString *)path isLfm3:(BOOL)isLfm3 {
     NSInputStream *stream = [NSInputStream inputStreamWithFileAtPath:path];
     [stream open];
     CC_SHA256_CTX ctx;
@@ -97,24 +118,30 @@ static NSString * const ModelURL = @"https://huggingface.co/Qwen/Qwen2.5-Coder-1
     CC_SHA256_Final(digest, &ctx);
     NSMutableString *hex = [NSMutableString string];
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+    if (isLfm3) return [hex isEqualToString:Lfm3ModelSHA];
     return [hex isEqualToString:@"cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046"] || [hex isEqualToString:@"29d8c98fa6b098e200069bfb88b9508dc3e85586d20cba59f8dda9a808165104"];
 }
 - (void)checkModel {
     self.modelReady = NO;
     [self updateButtons];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:[self modelPath]]) {
+    BOOL isLfm3 = [self isLfm3Selected];
+    NSString *label = [self selectedModelLabel];
+    NSString *path = [self modelPath];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
         self.status.stringValue = @"Model not installed";
-        self.detail.stringValue = @"Download Qwen 2.5 Coder 1.5B once to use nanos.";
+        self.detail.stringValue = [NSString stringWithFormat:@"Download %@ once to use nanos.", label];
         [self updateButtons];
         return;
     }
     self.status.stringValue = @"Checking model...";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        BOOL verified = [self verifyModel:[self modelPath]];
+        BOOL verified = [self verifyModel:path isLfm3:isLfm3];
         dispatch_async(dispatch_get_main_queue(), ^{
             self.modelReady = verified;
             self.status.stringValue = verified ? @"Ready to start" : @"Model verification failed";
-            self.detail.stringValue = verified ? @"Qwen 2.5 Coder 1.5B is installed locally." : @"Remove the invalid model file before downloading again.";
+            self.detail.stringValue = verified
+                ? [NSString stringWithFormat:@"%@ is installed locally.", label]
+                : @"Remove the invalid model file before downloading again.";
             [self updateButtons];
         });
     });
@@ -135,10 +162,10 @@ static NSString * const ModelURL = @"https://huggingface.co/Qwen/Qwen2.5-Coder-1
     self.progress.doubleValue = 0;
     self.progress.hidden = NO;
     self.status.stringValue = @"Downloading model...";
-    self.detail.stringValue = @"Qwen 2.5 Coder 1.5B is about 1.1 GB.";
+    self.detail.stringValue = [NSString stringWithFormat:@"%@ is about 1.1 GB.", [self selectedModelLabel]];
     [self updateButtons];
     self.session = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.defaultSessionConfiguration delegate:self delegateQueue:nil];
-    [[self.session downloadTaskWithURL:[NSURL URLWithString:ModelURL]] resume];
+    [[self.session downloadTaskWithURL:[NSURL URLWithString:[self selectedModelURL]]] resume];
 }
 - (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task didWriteData:(int64_t)bytesWritten totalBytesWritten:(int64_t)written totalBytesExpectedToWrite:(int64_t)expected {
     if (expected <= 0) return;
@@ -153,7 +180,7 @@ static NSString * const ModelURL = @"https://huggingface.co/Qwen/Qwen2.5-Coder-1
     else if (![[NSFileManager defaultManager] moveItemAtPath:location.path toPath:temporary error:&error]) {}
     if (!error) {
         dispatch_async(dispatch_get_main_queue(), ^{ self.status.stringValue = @"Verifying model..."; self.progress.hidden = YES; });
-        if (![self verifyModel:temporary]) error = [NSError errorWithDomain:@"ALGOm" code:2 userInfo:@{NSLocalizedDescriptionKey:@"The model did not pass verification."}];
+        if (![self verifyModel:temporary isLfm3:[self isLfm3Selected]]) error = [NSError errorWithDomain:@"ALGOm" code:2 userInfo:@{NSLocalizedDescriptionKey:@"The model did not pass verification."}];
         else [[NSFileManager defaultManager] moveItemAtPath:temporary toPath:[self modelPath] error:&error];
     }
     if (error) {
@@ -181,6 +208,7 @@ static NSString * const ModelURL = @"https://huggingface.co/Qwen/Qwen2.5-Coder-1
             }
             NSTask *process = [[NSTask alloc] init];
             process.executableURL = [[NSBundle mainBundle] URLForResource:@"algo-nanos-bridge" withExtension:nil];
+            process.arguments = @[[self modelPath]];
             process.standardOutput = [NSFileHandle fileHandleWithNullDevice];
             process.standardError = [NSFileHandle fileHandleWithNullDevice];
             __weak Controller *weakSelf = self;

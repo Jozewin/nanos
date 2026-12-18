@@ -19,7 +19,7 @@ use std::{
     env,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc as std_mpsc,
     },
@@ -28,13 +28,140 @@ use tokio::sync::{Semaphore, mpsc};
 use tower_http::cors::CorsLayer;
 
 const MODEL_STANDARD: &str = "qwen2.5-coder:1.5b";
+const MODEL_LFM3: &str = "lfm3";
 const MODEL_FAST: &str = "qwen2.5-coder:0.5b";
 const FILE_STANDARD: &str = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
+const FILE_LFM3: &str = "LFM3-1.7B-Q4_K_M.gguf";
 const FILE_FAST: &str = "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf";
+const LFM3_SERVER_URL: &str = "http://127.0.0.1:11436/v1/chat/completions";
+
+fn find_llama_server_bin() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("LLAMA_SERVER_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    let llama_root = home.join(".nanos").join("llama-cpp");
+    if let Ok(entries) = std::fs::read_dir(&llama_root) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("llama-server");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let direct = llama_root.join("llama-server");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    None
+}
+
+fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::Result<()> {
+    if ureq::get("http://127.0.0.1:11436/health")
+        .timeout(std::time::Duration::from_millis(500))
+        .call()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    let model_path = model_dir.join(FILE_LFM3);
+    anyhow::ensure!(
+        model_path.is_file(),
+        "LFM3 model file not found: {}",
+        model_path.display()
+    );
+    let bin = find_llama_server_bin().ok_or_else(|| {
+        anyhow::anyhow!("llama-server binary not found in ~/.nanos/llama-cpp (required for lfm3)")
+    })?;
+    let _child = std::process::Command::new(&bin)
+        .args([
+            "-m",
+            &model_path.to_string_lossy(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "11436",
+            "-c",
+            &context_window.to_string(),
+            "--reasoning-budget",
+            "0",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if ureq::get("http://127.0.0.1:11436/health")
+            .timeout(std::time::Duration::from_millis(500))
+            .call()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("Timed out waiting for lfm3 llama-server on 127.0.0.1:11436")
+}
+
+fn call_lfm3_chat(
+    messages: &[(String, String)],
+    structured: bool,
+    max_tokens: Option<usize>,
+    temperature: Option<f32>,
+) -> anyhow::Result<(String, String, u64, u64)> {
+    let mut api_messages: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|(role, content)| json!({"role": role, "content": content}))
+        .collect();
+    if structured {
+        api_messages.push(json!({
+            "role": "user",
+            "content": "Return valid JSON now with keys \"code\" (complete function signature and full body) and \"explanation\" (one concise sentence). Do not output a stub."
+        }));
+    }
+    let mut payload = json!({
+        "model": MODEL_LFM3,
+        "messages": api_messages,
+        "temperature": temperature.unwrap_or(0.1),
+        "top_k": 50,
+        "repeat_penalty": 1.1,
+    });
+    if let Some(n) = max_tokens {
+        payload["max_tokens"] = json!(n);
+    }
+    if structured {
+        payload["response_format"] = json!({"type": "json_object"});
+    }
+    let resp: serde_json::Value = ureq::post(LFM3_SERVER_URL)
+        .timeout(std::time::Duration::from_secs(120))
+        .send_json(payload)?
+        .into_json()?;
+    let content = resp["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let finish = resp["choices"][0]["finish_reason"]
+        .as_str()
+        .unwrap_or("stop")
+        .to_string();
+    let gen_tokens = resp["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    let prompt_tokens = resp["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    Ok((content, finish, gen_tokens, prompt_tokens))
+}
+
+struct LoadedModel {
+    name: &'static str,
+    engine: LlmEngine,
+}
 
 struct AppState {
-    engine: LlmEngine,
-    active_model: &'static str,
+    loaded: Mutex<LoadedModel>,
+    model_dir: PathBuf,
+    context_window: u32,
     slot: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
 }
@@ -81,7 +208,59 @@ fn is_unload_keep_alive(val: &Option<serde_json::Value>) -> bool {
 }
 
 fn is_supported_model_name(name: &str) -> bool {
-    name == MODEL_STANDARD || name == MODEL_FAST
+    name == MODEL_STANDARD || name == MODEL_LFM3 || name == MODEL_FAST
+}
+
+fn model_file_for_name(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        MODEL_STANDARD => Some((MODEL_STANDARD, FILE_STANDARD)),
+        MODEL_LFM3 => Some((MODEL_LFM3, FILE_LFM3)),
+        MODEL_FAST => Some((MODEL_FAST, FILE_FAST)),
+        _ => None,
+    }
+}
+
+fn list_installed_models(model_dir: &Path, active_model: &'static str) -> Vec<&'static str> {
+    let mut models = vec![active_model];
+    for (name, file) in [
+        (MODEL_STANDARD, FILE_STANDARD),
+        (MODEL_LFM3, FILE_LFM3),
+        (MODEL_FAST, FILE_FAST),
+    ] {
+        if name != active_model && model_dir.join(file).is_file() {
+            models.push(name);
+        }
+    }
+    models
+}
+
+fn ensure_loaded_model(state: &AppState, requested: &str) -> anyhow::Result<&'static str> {
+    let (target_name, target_file) = model_file_for_name(requested)
+        .ok_or_else(|| anyhow::anyhow!("Unsupported model: {requested}"))?;
+    let mut guard = state
+        .loaded
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Model state lock poisoned"))?;
+    if guard.name == target_name {
+        return Ok(guard.name);
+    }
+    let target_path = state.model_dir.join(target_file);
+    anyhow::ensure!(
+        target_path.is_file(),
+        "Requested model file is not installed: {}",
+        target_path.display()
+    );
+    let next_engine = LlmEngine::new(&ModelConfig {
+        path: Some(target_path.to_string_lossy().into_owned()),
+        context_window: state.context_window,
+        provider: Some("nanos-llama".into()),
+        api_url: None,
+        api_key: None,
+        model_name: None,
+    })?;
+    guard.engine = next_engine;
+    guard.name = target_name;
+    Ok(guard.name)
 }
 
 fn detect_total_ram_mib() -> Option<u64> {
@@ -137,15 +316,37 @@ fn default_model_dir() -> PathBuf {
         })
 }
 
-fn resolve_model_selection(arg1: Option<String>, fast_env: bool, model_dir: &Path) -> (PathBuf, &'static str) {
+fn resolve_model_selection(arg1: Option<String>, model_env: Option<String>, fast_env: bool, model_dir: &Path) -> (PathBuf, &'static str) {
     if let Some(arg) = arg1.filter(|a| !a.starts_with("--")) {
         let p = PathBuf::from(&arg);
-        let is_fast = arg.to_ascii_lowercase().contains("0.5b");
-        return (p, if is_fast { MODEL_FAST } else { MODEL_STANDARD });
+        let lower = arg.to_ascii_lowercase();
+        let name = if lower.contains("lfm3") {
+            MODEL_LFM3
+        } else if lower.contains("0.5b") {
+            MODEL_FAST
+        } else {
+            MODEL_STANDARD
+        };
+        return (p, name);
     }
-    let prefer_fast = fast_env || env::args().any(|a| a == "--fast");
+    let prefer_lfm3 = env::args().any(|a| a == "--lfm3")
+        || model_env
+            .as_deref()
+            .is_some_and(|v| v.to_ascii_lowercase().contains("lfm3"));
+    let prefer_fast = fast_env
+        || env::args().any(|a| a == "--fast")
+        || model_env
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("fast") || v.contains("0.5b"));
     let standard_path = model_dir.join(FILE_STANDARD);
+    let lfm3_path = model_dir.join(FILE_LFM3);
     let fast_path = model_dir.join(FILE_FAST);
+    if prefer_lfm3 {
+        if lfm3_path.is_file() {
+            return (lfm3_path, MODEL_LFM3);
+        }
+        return (standard_path, MODEL_STANDARD);
+    }
     if prefer_fast {
         if fast_path.is_file() {
             return (fast_path, MODEL_FAST);
@@ -154,6 +355,8 @@ fn resolve_model_selection(arg1: Option<String>, fast_env: bool, model_dir: &Pat
     }
     if standard_path.is_file() {
         (standard_path, MODEL_STANDARD)
+    } else if lfm3_path.is_file() {
+        (lfm3_path, MODEL_LFM3)
     } else if fast_path.is_file() {
         (fast_path, MODEL_FAST)
     } else {
@@ -162,20 +365,34 @@ fn resolve_model_selection(arg1: Option<String>, fast_env: bool, model_dir: &Pat
 }
 
 async fn tags(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    Json(json!({"models": [{"name": state.active_model}]}))
+    let active_model = state
+        .loaded
+        .lock()
+        .map(|g| g.name)
+        .unwrap_or(MODEL_STANDARD);
+    let models: Vec<serde_json::Value> = list_installed_models(&state.model_dir, active_model)
+        .into_iter()
+        .map(|name| json!({"name": name}))
+        .collect();
+    Json(json!({"models": models}))
 }
 
 async fn reset_context(State(state): State<Arc<AppState>>) -> Response {
     let Ok(permit) = state.slot.clone().acquire_owned().await else {
         return (StatusCode::SERVICE_UNAVAILABLE, "Model is unavailable").into_response();
     };
-    let active_model = state.active_model;
     let engine = state.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    let active_model = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let _ = engine.engine.reset_kv_cache();
+        if let Ok(guard) = engine.loaded.lock() {
+            let _ = guard.engine.reset_kv_cache();
+            guard.name
+        } else {
+            MODEL_STANDARD
+        }
     })
-    .await;
+    .await
+    .unwrap_or(MODEL_STANDARD);
     Json(json!({"model": active_model, "done": true, "done_reason": "unload", "status": "cleared"})).into_response()
 }
 
@@ -188,17 +405,22 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
     {
         return (StatusCode::BAD_REQUEST, "Invalid model or messages").into_response();
     }
-    let active_model = state.active_model;
     if is_unload_keep_alive(&body.keep_alive) || body.messages.is_empty() {
         let Ok(permit) = state.slot.clone().acquire_owned().await else {
             return (StatusCode::SERVICE_UNAVAILABLE, "Model is unavailable").into_response();
         };
         let engine = state.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let active_model = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let _ = engine.engine.reset_kv_cache();
+            if let Ok(guard) = engine.loaded.lock() {
+                let _ = guard.engine.reset_kv_cache();
+                guard.name
+            } else {
+                MODEL_STANDARD
+            }
         })
-        .await;
+        .await
+        .unwrap_or(MODEL_STANDARD);
         return Json(json!({
             "model": active_model,
             "message": {"role": "assistant", "content": ""},
@@ -214,6 +436,70 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         return (StatusCode::SERVICE_UNAVAILABLE, "Model is unavailable").into_response();
     };
     drop(waiting);
+    let requested_model = body.model.clone();
+    if requested_model == MODEL_LFM3 {
+        let model_dir = state.model_dir.clone();
+        let ctx_win = state.context_window;
+        let msg_pairs: Vec<(String, String)> = body
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect();
+        let structured = body.format.is_some();
+        let max_tokens = body
+            .options
+            .as_ref()
+            .and_then(|o| o.num_predict)
+            .filter(|&n| n > 0)
+            .map(|n| n as usize);
+        let temperature = body.options.as_ref().and_then(|o| o.temperature);
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            ensure_lfm3_server_running(&model_dir, ctx_win)?;
+            call_lfm3_chat(&msg_pairs, structured, max_tokens, temperature)
+        })
+        .await;
+        return match result {
+            Ok(Ok((content, finish, gen_tokens, prompt_tokens))) => {
+                let response = json!({
+                    "model": MODEL_LFM3,
+                    "message": {"role": "assistant", "content": content},
+                    "done": true,
+                    "done_reason": finish,
+                    "eval_count": gen_tokens,
+                    "prompt_eval_count": prompt_tokens
+                });
+                if body.stream {
+                    (
+                        [(header::CONTENT_TYPE, "application/x-ndjson")],
+                        format!("{}\n", response),
+                    )
+                        .into_response()
+                } else {
+                    Json(response).into_response()
+                }
+            }
+            Ok(Err(err)) => {
+                (StatusCode::SERVICE_UNAVAILABLE, format!("LFM3 inference failed: {err}"))
+                    .into_response()
+            }
+            Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "LFM3 inference failed").into_response(),
+        };
+    }
+    let swap_state = state.clone();
+    let active_model = match tokio::task::spawn_blocking(move || {
+        ensure_loaded_model(&swap_state, &requested_model)
+    })
+    .await
+    {
+        Ok(Ok(name)) => name,
+        Ok(Err(err)) => {
+            return (StatusCode::BAD_REQUEST, format!("Model unavailable: {err}")).into_response();
+        }
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Model switch failed").into_response();
+        }
+    };
     let mut prompt = String::new();
     for message in &body.messages {
         prompt.push_str(&format!(
@@ -224,7 +510,11 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
     if body.format.is_some() {
         prompt.push_str("<|im_start|>user\nReturn valid JSON now with keys \"code\" (complete function signature and full body) and \"explanation\" (one concise sentence). Do not output a stub.\n<|im_end|>\n");
     }
-    prompt.push_str("<|im_start|>assistant\n");
+    if active_model == MODEL_LFM3 {
+        prompt.push_str("<|im_start|>assistant\n<think></think>");
+    } else {
+        prompt.push_str("<|im_start|>assistant\n");
+    }
     let engine = state.clone();
     let structured = body.format.is_some();
     let max_tokens = body
@@ -263,13 +553,19 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         });
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let res = engine.engine.infer_with_params(
-                &prompt,
-                false,
-                max_tokens,
-                infer_options,
-                Some(std_tx),
-            );
+            let res = engine
+                .loaded
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Model state lock poisoned"))
+                .and_then(|guard| {
+                    guard.engine.infer_with_params(
+                        &prompt,
+                        false,
+                        max_tokens,
+                        infer_options,
+                        Some(std_tx),
+                    )
+                });
             let _ = forward_handle.join();
             match res {
                 Ok(reply) if reply.stop_reason != "error" && reply.stop_reason != "cancelled" => {
@@ -305,8 +601,14 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         engine
-            .engine
-            .infer_with_params(&prompt, structured, max_tokens, infer_options, None)
+            .loaded
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Model state lock poisoned"))
+            .and_then(|guard| {
+                guard
+                    .engine
+                    .infer_with_params(&prompt, structured, max_tokens, infer_options, None)
+            })
     })
     .await;
     match result {
@@ -346,13 +648,12 @@ async fn allow_private_network(req: Request<Body>, next: Next) -> Response {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let model_dir = default_model_dir();
+    let model_env = env::var("ALGO_M_MODEL").ok();
     let fast_env = env::var("ALGO_M_FAST")
         .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        || env::var("ALGO_M_MODEL")
-            .ok()
-            .is_some_and(|v| v.eq_ignore_ascii_case("fast") || v.contains("0.5b"));
-    let (model_path, active_model) = resolve_model_selection(env::args().nth(1), fast_env, &model_dir);
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let (model_path, active_model) =
+        resolve_model_selection(env::args().nth(1), model_env, fast_env, &model_dir);
     anyhow::ensure!(Path::new(&model_path).is_file(), "Model file not found: {}", model_path.display());
     let env_ctx = env::var("ALGO_M_CTX")
         .or_else(|_| env::var("NANOS_CTX_SIZE"))
@@ -391,8 +692,12 @@ async fn main() -> anyhow::Result<()> {
         .layer(cors)
         .layer(middleware::from_fn(allow_private_network))
         .with_state(Arc::new(AppState {
-            engine,
-            active_model,
+            loaded: Mutex::new(LoadedModel {
+                name: active_model,
+                engine,
+            }),
+            model_dir,
+            context_window,
             slot: Arc::new(Semaphore::new(1)),
             waiting: Arc::new(Semaphore::new(4)),
         }));
@@ -437,8 +742,9 @@ mod tests {
     }
 
     #[test]
-    fn accepts_standard_and_fast_models() {
+    fn accepts_standard_lfm3_and_fast_models() {
         assert!(is_supported_model_name("qwen2.5-coder:1.5b"));
+        assert!(is_supported_model_name("lfm3"));
         assert!(is_supported_model_name("qwen2.5-coder:0.5b"));
         assert!(!is_supported_model_name("llama3:8b"));
     }

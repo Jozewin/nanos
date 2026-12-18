@@ -12,7 +12,7 @@ cargo run --release --manifest-path experimental/nanos-bridge/Cargo.toml
 npm run dev
 ```
 
-In the workbench agent settings (on `https://algoskills.in` or `http://localhost:3000`), choose **Method 2: ALGO(m) (:11435)** (or enter `http://127.0.0.1:11435`) and select `qwen2.5-coder:1.5b`. If Ollama (`11434`) is not running, the workspace and catalog also auto-detect `ALGO(m)` on `11435`.
+In the workbench agent settings (on `https://algoskills.in` or `http://localhost:3000`), choose **Method 1: ALGO(m) (:11435)** (or enter `http://127.0.0.1:11435`) and select `qwen2.5-coder:1.5b` or `lfm3`. If Ollama (`11434`) is not running, the workspace and catalog also auto-detect `ALGO(m)` on `11435`.
 
 ## Native ALGO(m) Desktop Runners (macOS, Linux, Windows)
 
