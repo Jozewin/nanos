@@ -135,6 +135,7 @@ fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::
             "--cache-reuse",
             "256",
             "--no-webui",
+            "--jinja",
             "--reasoning-budget",
             "0",
             "--chat-template-kwargs",
@@ -169,17 +170,34 @@ fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::
     anyhow::bail!("Timed out waiting for lfm3 llama-server on 127.0.0.1:11436")
 }
 
+fn serialize_lfm3_messages(messages: &[Message]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut obj = json!({"role": m.role, "content": m.content});
+            if let Some(ref tc) = m.tool_calls {
+                obj["tool_calls"] = json!(tc);
+            }
+            if let Some(ref id) = m.tool_call_id {
+                obj["tool_call_id"] = json!(id);
+            }
+            if let Some(ref name) = m.name {
+                obj["name"] = json!(name);
+            }
+            obj
+        })
+        .collect()
+}
+
 fn build_lfm3_payload(
-    messages: &[(String, String)],
+    messages: &[Message],
+    tools: Option<&[serde_json::Value]>,
     structured: bool,
     stream: bool,
     max_tokens: Option<usize>,
     temperature: Option<f32>,
 ) -> serde_json::Value {
-    let mut api_messages: Vec<serde_json::Value> = messages
-        .iter()
-        .map(|(role, content)| json!({"role": role, "content": content}))
-        .collect();
+    let mut api_messages = serialize_lfm3_messages(messages);
     if structured {
         api_messages.push(json!({
             "role": "user",
@@ -198,13 +216,17 @@ fn build_lfm3_payload(
         "repeat_penalty": 1.1,
         "chat_template_kwargs": {"enable_thinking": false},
     });
+    if let Some(t) = tools.filter(|t| !t.is_empty()) {
+        payload["tools"] = json!(t);
+        payload["tool_choice"] = json!("auto");
+    }
     if structured {
         payload["response_format"] = json!({"type": "json_object"});
     }
     payload
 }
 
-fn trim_messages_for_retry(messages: &[(String, String)]) -> Vec<(String, String)> {
+fn trim_messages_for_retry(messages: &[Message]) -> Vec<Message> {
     if messages.len() <= 2 {
         return messages.to_vec();
     }
@@ -219,48 +241,53 @@ fn trim_messages_for_retry(messages: &[(String, String)]) -> Vec<(String, String
 }
 
 fn call_lfm3_chat(
-    messages: &[(String, String)],
+    messages: &[Message],
+    tools: Option<&[serde_json::Value]>,
     structured: bool,
     max_tokens: Option<usize>,
     temperature: Option<f32>,
-) -> anyhow::Result<(String, String, u64, u64)> {
-    let payload = build_lfm3_payload(messages, structured, false, max_tokens, temperature);
+) -> anyhow::Result<(String, Option<Vec<serde_json::Value>>, String, u64, u64)> {
+    let payload = build_lfm3_payload(messages, tools, structured, false, max_tokens, temperature);
     let response = match lfm3_http_agent().post(LFM3_SERVER_URL).send_json(payload) {
         Ok(r) => r,
         Err(_) if messages.len() > 2 => {
             let compact = trim_messages_for_retry(messages);
-            let retry_payload = build_lfm3_payload(&compact, structured, false, max_tokens, temperature);
+            let retry_payload =
+                build_lfm3_payload(&compact, tools, structured, false, max_tokens, temperature);
             lfm3_http_agent().post(LFM3_SERVER_URL).send_json(retry_payload)?
         }
         Err(e) => return Err(e.into()),
     };
     let resp: serde_json::Value = response.into_json()?;
-    let content = resp["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    let msg = &resp["choices"][0]["message"];
+    let content = msg["content"].as_str().unwrap_or("").to_string();
+    let tool_calls = msg["tool_calls"]
+        .as_array()
+        .filter(|arr| !arr.is_empty())
+        .cloned();
     let finish = resp["choices"][0]["finish_reason"]
         .as_str()
         .unwrap_or("stop")
         .to_string();
     let gen_tokens = resp["usage"]["completion_tokens"].as_u64().unwrap_or(0);
     let prompt_tokens = resp["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-    Ok((content, finish, gen_tokens, prompt_tokens))
+    Ok((content, tool_calls, finish, gen_tokens, prompt_tokens))
 }
 
 fn call_lfm3_chat_stream(
-    messages: &[(String, String)],
+    messages: &[Message],
     max_tokens: Option<usize>,
     temperature: Option<f32>,
     tx: &mpsc::UnboundedSender<String>,
     cancel_flag: &Arc<AtomicBool>,
 ) -> anyhow::Result<(String, u64, u64)> {
-    let payload = build_lfm3_payload(messages, false, true, max_tokens, temperature);
+    let payload = build_lfm3_payload(messages, None, false, true, max_tokens, temperature);
     let resp = match lfm3_http_agent().post(LFM3_SERVER_URL).send_json(payload) {
         Ok(r) => r,
         Err(_) if messages.len() > 2 => {
             let compact = trim_messages_for_retry(messages);
-            let retry_payload = build_lfm3_payload(&compact, false, true, max_tokens, temperature);
+            let retry_payload =
+                build_lfm3_payload(&compact, None, false, true, max_tokens, temperature);
             lfm3_http_agent().post(LFM3_SERVER_URL).send_json(retry_payload)?
         }
         Err(e) => return Err(e.into()),
@@ -332,10 +359,17 @@ struct AppState {
 struct SetModelRequest {
     model: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Message {
     role: String,
+    #[serde(default)]
     content: String,
+    #[serde(default)]
+    tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
 }
 #[derive(Deserialize, Default)]
 struct ChatOptions {
@@ -352,6 +386,7 @@ struct Chat {
     #[serde(default)]
     stream: bool,
     format: Option<serde_json::Value>,
+    tools: Option<Vec<serde_json::Value>>,
     keep_alive: Option<serde_json::Value>,
     options: Option<ChatOptions>,
 }
@@ -622,7 +657,8 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
     if !is_supported_model_name(&body.model)
         || body.messages.len() > 100
         || body.messages.iter().any(|m| {
-            m.content.len() > 100_000 || !["system", "user", "assistant"].contains(&m.role.as_str())
+            m.content.len() > 100_000
+                || !["system", "user", "assistant", "tool"].contains(&m.role.as_str())
         })
     {
         return (StatusCode::BAD_REQUEST, "Invalid model or messages").into_response();
@@ -672,11 +708,9 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
     if requested_model == MODEL_LFM3 {
         let model_dir = state.model_dir.clone();
         let ctx_win = state.context_window;
-        let msg_pairs: Vec<(String, String)> = body
-            .messages
-            .iter()
-            .map(|m| (m.role.clone(), m.content.clone()))
-            .collect();
+        let messages = body.messages.clone();
+        let tools = body.tools.clone();
+        let has_tools = tools.as_ref().is_some_and(|t| !t.is_empty());
         let structured = body.format.is_some();
         let max_tokens = body
             .options
@@ -685,7 +719,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
             .filter(|&n| n > 0)
             .map(|n| n as usize);
         let temperature = body.options.as_ref().and_then(|o| o.temperature);
-        if body.stream && !structured {
+        if body.stream && !structured && !has_tools {
             let (tx, rx) = mpsc::unbounded_channel::<String>();
             let cancel_flag = Arc::new(AtomicBool::new(false));
             let worker_cancel = cancel_flag.clone();
@@ -698,7 +732,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
                     ));
                     return;
                 }
-                match call_lfm3_chat_stream(&msg_pairs, max_tokens, temperature, &tx, &worker_cancel) {
+                match call_lfm3_chat_stream(&messages, max_tokens, temperature, &tx, &worker_cancel) {
                     Ok((finish, gen_tokens, prompt_tokens)) if finish != "cancelled" => {
                         let _ = tx.send(format!(
                             "{}\n",
@@ -736,14 +770,18 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             ensure_lfm3_server_running(&model_dir, ctx_win)?;
-            call_lfm3_chat(&msg_pairs, structured, max_tokens, temperature)
+            call_lfm3_chat(&messages, tools.as_deref(), structured, max_tokens, temperature)
         })
         .await;
         return match result {
-            Ok(Ok((content, finish, gen_tokens, prompt_tokens))) => {
+            Ok(Ok((content, tool_calls, finish, gen_tokens, prompt_tokens))) => {
+                let mut msg = json!({"role": "assistant", "content": content});
+                if let Some(tc) = tool_calls {
+                    msg["tool_calls"] = json!(tc);
+                }
                 let response = json!({
                     "model": MODEL_LFM3,
-                    "message": {"role": "assistant", "content": content},
+                    "message": msg,
                     "done": true,
                     "done_reason": finish,
                     "eval_count": gen_tokens,
