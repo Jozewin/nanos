@@ -17,6 +17,7 @@ use serde_json::json;
 use std::{
     convert::Infallible,
     env,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -88,8 +89,22 @@ fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::
             "11436",
             "-c",
             &context_window.to_string(),
+            "-ngl",
+            "99",
+            "-fa",
+            "on",
+            "-np",
+            "1",
+            "-b",
+            "1024",
+            "-ub",
+            "512",
+            "--cache-reuse",
+            "256",
             "--reasoning-budget",
             "0",
+            "--chat-template-kwargs",
+            r#"{"enable_thinking":false}"#,
         ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -107,12 +122,13 @@ fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::
     anyhow::bail!("Timed out waiting for lfm3 llama-server on 127.0.0.1:11436")
 }
 
-fn call_lfm3_chat(
+fn build_lfm3_payload(
     messages: &[(String, String)],
     structured: bool,
+    stream: bool,
     max_tokens: Option<usize>,
     temperature: Option<f32>,
-) -> anyhow::Result<(String, String, u64, u64)> {
+) -> serde_json::Value {
     let mut api_messages: Vec<serde_json::Value> = messages
         .iter()
         .map(|(role, content)| json!({"role": role, "content": content}))
@@ -123,21 +139,33 @@ fn call_lfm3_chat(
             "content": "Return valid JSON now with keys \"code\" (complete function signature and full body) and \"explanation\" (one concise sentence). Do not output a stub."
         }));
     }
+    let effective_max = max_tokens.unwrap_or(320).clamp(32, 1024);
     let mut payload = json!({
         "model": MODEL_LFM3,
         "messages": api_messages,
+        "stream": stream,
+        "cache_prompt": true,
+        "max_tokens": effective_max,
         "temperature": temperature.unwrap_or(0.1),
         "top_k": 50,
         "repeat_penalty": 1.1,
+        "chat_template_kwargs": {"enable_thinking": false},
     });
-    if let Some(n) = max_tokens {
-        payload["max_tokens"] = json!(n);
-    }
     if structured {
         payload["response_format"] = json!({"type": "json_object"});
     }
+    payload
+}
+
+fn call_lfm3_chat(
+    messages: &[(String, String)],
+    structured: bool,
+    max_tokens: Option<usize>,
+    temperature: Option<f32>,
+) -> anyhow::Result<(String, String, u64, u64)> {
+    let payload = build_lfm3_payload(messages, structured, false, max_tokens, temperature);
     let resp: serde_json::Value = ureq::post(LFM3_SERVER_URL)
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(std::time::Duration::from_secs(60))
         .send_json(payload)?
         .into_json()?;
     let content = resp["choices"][0]["message"]["content"]
@@ -151,6 +179,66 @@ fn call_lfm3_chat(
     let gen_tokens = resp["usage"]["completion_tokens"].as_u64().unwrap_or(0);
     let prompt_tokens = resp["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
     Ok((content, finish, gen_tokens, prompt_tokens))
+}
+
+fn call_lfm3_chat_stream(
+    messages: &[(String, String)],
+    max_tokens: Option<usize>,
+    temperature: Option<f32>,
+    tx: &mpsc::UnboundedSender<String>,
+    cancel_flag: &Arc<AtomicBool>,
+) -> anyhow::Result<(String, u64, u64)> {
+    let payload = build_lfm3_payload(messages, false, true, max_tokens, temperature);
+    let resp = ureq::post(LFM3_SERVER_URL)
+        .timeout(std::time::Duration::from_secs(60))
+        .send_json(payload)?;
+    let reader = BufReader::new(resp.into_reader());
+    let mut finish = "stop".to_string();
+    let mut gen_tokens: u64 = 0;
+    let mut prompt_tokens: u64 = 0;
+    for line in reader.lines() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Ok(("cancelled".to_string(), gen_tokens, prompt_tokens));
+        }
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            break;
+        }
+        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        if let Some(delta) = chunk["choices"][0]["delta"]["content"].as_str() {
+            if !delta.is_empty() {
+                gen_tokens += 1;
+                let ndjson = format!(
+                    "{}\n",
+                    json!({"model": MODEL_LFM3, "message": {"role": "assistant", "content": delta}, "done": false})
+                );
+                if tx.send(ndjson).is_err() {
+                    break;
+                }
+            }
+        }
+        if let Some(reason) = chunk["choices"][0]["finish_reason"].as_str() {
+            if !reason.is_empty() {
+                finish = reason.to_string();
+            }
+        }
+        if let Some(u) = chunk.get("usage") {
+            if let Some(c) = u["completion_tokens"].as_u64() {
+                gen_tokens = c;
+            }
+            if let Some(p) = u["prompt_tokens"].as_u64() {
+                prompt_tokens = p;
+            }
+        }
+    }
+    Ok((finish, gen_tokens, prompt_tokens))
 }
 
 struct LoadedModel {
@@ -520,6 +608,54 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
             .filter(|&n| n > 0)
             .map(|n| n as usize);
         let temperature = body.options.as_ref().and_then(|o| o.temperature);
+        if body.stream && !structured {
+            let (tx, rx) = mpsc::unbounded_channel::<String>();
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let worker_cancel = cancel_flag.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if let Err(err) = ensure_lfm3_server_running(&model_dir, ctx_win) {
+                    let _ = tx.send(format!(
+                        "{}\n",
+                        json!({"error": format!("LFM3 unavailable: {err}"), "done": true})
+                    ));
+                    return;
+                }
+                match call_lfm3_chat_stream(&msg_pairs, max_tokens, temperature, &tx, &worker_cancel) {
+                    Ok((finish, gen_tokens, prompt_tokens)) if finish != "cancelled" => {
+                        let _ = tx.send(format!(
+                            "{}\n",
+                            json!({
+                                "model": MODEL_LFM3,
+                                "message": {"role": "assistant", "content": ""},
+                                "done": true,
+                                "done_reason": finish,
+                                "eval_count": gen_tokens,
+                                "prompt_eval_count": prompt_tokens
+                            })
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = tx.send(format!(
+                            "{}\n",
+                            json!({"error": format!("LFM3 inference failed: {err}"), "done": true})
+                        ));
+                    }
+                }
+            });
+            let stream_guard = CancelDropGuard(cancel_flag);
+            let body_stream = stream::unfold((rx, stream_guard), |(mut rx, guard)| async move {
+                rx.recv()
+                    .await
+                    .map(|chunk| (Ok::<String, Infallible>(chunk), (rx, guard)))
+            });
+            return (
+                [(header::CONTENT_TYPE, "application/x-ndjson")],
+                Body::from_stream(body_stream),
+            )
+                .into_response();
+        }
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             ensure_lfm3_server_running(&model_dir, ctx_win)?;
