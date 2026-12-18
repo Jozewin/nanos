@@ -25,7 +25,7 @@ static NSString * const Lfm3ModelSHA = @"43a7d09a0e9cba91b63eb7052488b9564569bdd
 @end
 
 @implementation Controller
-- (BOOL)isLfm3Selected { return self.modelSelector && self.modelSelector.indexOfSelectedItem == 1; }
+- (BOOL)isLfm3Selected { return !self.modelSelector || self.modelSelector.indexOfSelectedItem == 0; }
 - (NSString *)selectedModelTag { return [self isLfm3Selected] ? @"lfm3" : @"qwen2.5-coder:1.5b"; }
 - (NSString *)selectedModelName { return [self isLfm3Selected] ? Lfm3ModelName : QwenModelName; }
 - (NSString *)selectedModelURL { return [self isLfm3Selected] ? Lfm3ModelURL : QwenModelURL; }
@@ -65,8 +65,8 @@ static NSString * const Lfm3ModelSHA = @"43a7d09a0e9cba91b63eb7052488b9564569bdd
     subtitle.textColor = NSColor.secondaryLabelColor;
     self.modelSelector = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(32, 206, 456, 26) pullsDown:NO];
     [self.modelSelector addItemsWithTitles:@[
-        @"Qwen 2.5 Coder 1.5B (qwen2.5-coder:1.5b)",
-        @"Liquid AI LFM3 1.7B (lfm3)"
+        @"Liquid AI LFM3 1.7B (lfm3)",
+        @"Qwen 2.5 Coder 1.5B (qwen2.5-coder:1.5b)"
     ]];
     self.modelSelector.target = self;
     self.modelSelector.action = @selector(modelChanged:);
@@ -114,7 +114,7 @@ static NSString * const Lfm3ModelSHA = @"43a7d09a0e9cba91b63eb7052488b9564569bdd
         if (![json isKindOfClass:[NSDictionary class]]) return;
         NSString *active = json[@"active_model"];
         if (![active isKindOfClass:[NSString class]]) return;
-        NSInteger targetIndex = [active isEqualToString:@"lfm3"] ? 1 : 0;
+        NSInteger targetIndex = [active isEqualToString:@"lfm3"] ? 0 : 1;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.downloading) return;
             if (self.modelSelector.indexOfSelectedItem != targetIndex) {

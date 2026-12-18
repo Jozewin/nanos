@@ -534,14 +534,14 @@ fn resolve_model_selection(arg1: Option<String>, model_env: Option<String>, fast
         }
         return (standard_path, MODEL_STANDARD);
     }
-    if standard_path.is_file() {
-        (standard_path, MODEL_STANDARD)
-    } else if lfm3_path.is_file() {
+    if lfm3_path.is_file() {
         (lfm3_path, MODEL_LFM3)
+    } else if standard_path.is_file() {
+        (standard_path, MODEL_STANDARD)
     } else if fast_path.is_file() {
         (fast_path, MODEL_FAST)
     } else {
-        (standard_path, MODEL_STANDARD)
+        (lfm3_path, MODEL_LFM3)
     }
 }
 
