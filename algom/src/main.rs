@@ -155,15 +155,21 @@ fn call_lfm3_chat(
 
 struct LoadedModel {
     name: &'static str,
-    engine: LlmEngine,
+    engine: Option<LlmEngine>,
 }
 
 struct AppState {
     loaded: Mutex<LoadedModel>,
+    selected_model: Mutex<&'static str>,
     model_dir: PathBuf,
     context_window: u32,
     slot: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
+}
+
+#[derive(Deserialize)]
+struct SetModelRequest {
+    model: String,
 }
 #[derive(Deserialize)]
 struct Message {
@@ -241,7 +247,7 @@ fn ensure_loaded_model(state: &AppState, requested: &str) -> anyhow::Result<&'st
         .loaded
         .lock()
         .map_err(|_| anyhow::anyhow!("Model state lock poisoned"))?;
-    if guard.name == target_name {
+    if guard.name == target_name && guard.engine.is_some() {
         return Ok(guard.name);
     }
     let target_path = state.model_dir.join(target_file);
@@ -258,9 +264,23 @@ fn ensure_loaded_model(state: &AppState, requested: &str) -> anyhow::Result<&'st
         api_key: None,
         model_name: None,
     })?;
-    guard.engine = next_engine;
+    guard.engine = Some(next_engine);
     guard.name = target_name;
     Ok(guard.name)
+}
+
+fn persist_active_model(model_dir: &Path, model_name: &str) {
+    if let Some(parent) = model_dir.parent() {
+        let _ = std::fs::write(parent.join("active-model"), format!("{model_name}\n"));
+    }
+}
+
+fn read_persisted_active_model(model_dir: &Path) -> Option<String> {
+    let parent = model_dir.parent()?;
+    std::fs::read_to_string(parent.join("active-model"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn detect_total_ram_mib() -> Option<u64> {
@@ -366,15 +386,48 @@ fn resolve_model_selection(arg1: Option<String>, model_env: Option<String>, fast
 
 async fn tags(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let active_model = state
-        .loaded
+        .selected_model
         .lock()
-        .map(|g| g.name)
+        .map(|g| *g)
         .unwrap_or(MODEL_STANDARD);
     let models: Vec<serde_json::Value> = list_installed_models(&state.model_dir, active_model)
         .into_iter()
         .map(|name| json!({"name": name}))
         .collect();
-    Json(json!({"models": models}))
+    Json(json!({"active_model": active_model, "models": models}))
+}
+
+async fn set_model(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SetModelRequest>,
+) -> Response {
+    let Some((target_name, target_file)) = model_file_for_name(body.model.trim()) else {
+        return (StatusCode::BAD_REQUEST, "Unsupported model").into_response();
+    };
+    let target_path = state.model_dir.join(target_file);
+    if !target_path.is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("Model file not installed: {target_file}"),
+        )
+            .into_response();
+    }
+    if let Ok(mut guard) = state.selected_model.lock() {
+        *guard = target_name;
+    }
+    persist_active_model(&state.model_dir, target_name);
+    if target_name == MODEL_LFM3 {
+        let model_dir = state.model_dir.clone();
+        let ctx_win = state.context_window;
+        tokio::task::spawn_blocking(move || {
+            let _ = ensure_lfm3_server_running(&model_dir, ctx_win);
+        });
+    }
+    let models: Vec<serde_json::Value> = list_installed_models(&state.model_dir, target_name)
+        .into_iter()
+        .map(|name| json!({"name": name}))
+        .collect();
+    Json(json!({"active_model": target_name, "models": models})).into_response()
 }
 
 async fn reset_context(State(state): State<Arc<AppState>>) -> Response {
@@ -385,11 +438,15 @@ async fn reset_context(State(state): State<Arc<AppState>>) -> Response {
     let active_model = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         if let Ok(guard) = engine.loaded.lock() {
-            let _ = guard.engine.reset_kv_cache();
-            guard.name
-        } else {
-            MODEL_STANDARD
+            if let Some(ref eng) = guard.engine {
+                let _ = eng.reset_kv_cache();
+            }
         }
+        engine
+            .selected_model
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(MODEL_STANDARD)
     })
     .await
     .unwrap_or(MODEL_STANDARD);
@@ -413,11 +470,15 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         let active_model = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             if let Ok(guard) = engine.loaded.lock() {
-                let _ = guard.engine.reset_kv_cache();
-                guard.name
-            } else {
-                MODEL_STANDARD
+                if let Some(ref eng) = guard.engine {
+                    let _ = eng.reset_kv_cache();
+                }
             }
+            engine
+                .selected_model
+                .lock()
+                .map(|g| *g)
+                .unwrap_or(MODEL_STANDARD)
         })
         .await
         .unwrap_or(MODEL_STANDARD);
@@ -437,6 +498,12 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
     };
     drop(waiting);
     let requested_model = body.model.clone();
+    if let Some((canonical_name, _)) = model_file_for_name(&requested_model) {
+        if let Ok(mut guard) = state.selected_model.lock() {
+            *guard = canonical_name;
+        }
+        persist_active_model(&state.model_dir, canonical_name);
+    }
     if requested_model == MODEL_LFM3 {
         let model_dir = state.model_dir.clone();
         let ctx_win = state.context_window;
@@ -558,7 +625,11 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Model state lock poisoned"))
                 .and_then(|guard| {
-                    guard.engine.infer_with_params(
+                    let eng = guard
+                        .engine
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("No local nanos engine loaded"))?;
+                    eng.infer_with_params(
                         &prompt,
                         false,
                         max_tokens,
@@ -605,9 +676,11 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
             .lock()
             .map_err(|_| anyhow::anyhow!("Model state lock poisoned"))
             .and_then(|guard| {
-                guard
+                let eng = guard
                     .engine
-                    .infer_with_params(&prompt, structured, max_tokens, infer_options, None)
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("No local nanos engine loaded"))?;
+                eng.infer_with_params(&prompt, structured, max_tokens, infer_options, None)
             })
     })
     .await;
@@ -648,26 +721,48 @@ async fn allow_private_network(req: Request<Body>, next: Next) -> Response {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let model_dir = default_model_dir();
-    let model_env = env::var("ALGO_M_MODEL").ok();
+    let model_env = env::var("ALGO_M_MODEL")
+        .ok()
+        .or_else(|| read_persisted_active_model(&model_dir));
     let fast_env = env::var("ALGO_M_FAST")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let (model_path, active_model) =
         resolve_model_selection(env::args().nth(1), model_env, fast_env, &model_dir);
     anyhow::ensure!(Path::new(&model_path).is_file(), "Model file not found: {}", model_path.display());
+    persist_active_model(&model_dir, active_model);
     let env_ctx = env::var("ALGO_M_CTX")
         .or_else(|_| env::var("NANOS_CTX_SIZE"))
         .ok()
         .and_then(|v| v.parse::<u32>().ok());
     let context_window = resolve_context_window(cfg!(target_os = "macos"), env_ctx, detect_total_ram_mib());
-    let engine = LlmEngine::new(&ModelConfig {
-        path: Some(model_path.to_string_lossy().into_owned()),
-        context_window,
-        provider: Some("nanos-llama".into()),
-        api_url: None,
-        api_key: None,
-        model_name: None,
-    })?;
+    let (loaded_name, engine) = if active_model == MODEL_LFM3 {
+        let _ = ensure_lfm3_server_running(&model_dir, context_window);
+        let fallback_qwen = model_dir.join(FILE_STANDARD);
+        if fallback_qwen.is_file() {
+            let eng = LlmEngine::new(&ModelConfig {
+                path: Some(fallback_qwen.to_string_lossy().into_owned()),
+                context_window,
+                provider: Some("nanos-llama".into()),
+                api_url: None,
+                api_key: None,
+                model_name: None,
+            })?;
+            (MODEL_STANDARD, Some(eng))
+        } else {
+            (MODEL_LFM3, None)
+        }
+    } else {
+        let eng = LlmEngine::new(&ModelConfig {
+            path: Some(model_path.to_string_lossy().into_owned()),
+            context_window,
+            provider: Some("nanos-llama".into()),
+            api_url: None,
+            api_key: None,
+            model_name: None,
+        })?;
+        (active_model, Some(eng))
+    };
     let mut origins = vec![
         HeaderValue::from_static("http://localhost:3000"),
         HeaderValue::from_static("http://127.0.0.1:3000"),
@@ -686,6 +781,7 @@ async fn main() -> anyhow::Result<()> {
         .allow_headers([header::CONTENT_TYPE]);
     let app = Router::new()
         .route("/api/tags", get(tags))
+        .route("/api/model", post(set_model))
         .route("/api/chat", post(chat))
         .route("/api/generate", post(reset_context))
         .route("/api/reset", post(reset_context))
@@ -693,9 +789,10 @@ async fn main() -> anyhow::Result<()> {
         .layer(middleware::from_fn(allow_private_network))
         .with_state(Arc::new(AppState {
             loaded: Mutex::new(LoadedModel {
-                name: active_model,
+                name: loaded_name,
                 engine,
             }),
+            selected_model: Mutex::new(active_model),
             model_dir,
             context_window,
             slot: Arc::new(Semaphore::new(1)),

@@ -18,6 +18,7 @@ static NSString * const Lfm3ModelSHA = @"3793e1e6e2266919d6e015287221b41100175a9
 @property (nonatomic, strong) NSButton *downloadButton;
 @property (nonatomic, strong) NSTask *server;
 @property (nonatomic, strong) NSURLSession *session;
+@property (nonatomic, strong) NSTimer *syncTimer;
 @property BOOL modelReady;
 @property BOOL downloading;
 @property BOOL stoppingServer;
@@ -25,6 +26,7 @@ static NSString * const Lfm3ModelSHA = @"3793e1e6e2266919d6e015287221b41100175a9
 
 @implementation Controller
 - (BOOL)isLfm3Selected { return self.modelSelector && self.modelSelector.indexOfSelectedItem == 1; }
+- (NSString *)selectedModelTag { return [self isLfm3Selected] ? @"lfm3" : @"qwen2.5-coder:1.5b"; }
 - (NSString *)selectedModelName { return [self isLfm3Selected] ? Lfm3ModelName : QwenModelName; }
 - (NSString *)selectedModelURL { return [self isLfm3Selected] ? Lfm3ModelURL : QwenModelURL; }
 - (NSString *)selectedModelLabel { return [self isLfm3Selected] ? @"Liquid AI LFM3 1.7B" : @"Qwen 2.5 Coder 1.5B"; }
@@ -88,20 +90,69 @@ static NSString * const Lfm3ModelSHA = @"3793e1e6e2266919d6e015287221b41100175a9
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     [self checkModel];
+    self.syncTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(syncActiveModelFromBridge) userInfo:nil repeats:YES];
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { return YES; }
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [self.syncTimer invalidate];
     [self.session invalidateAndCancel];
     if (self.server.isRunning) [self.server terminate];
 }
 - (void)updateButtons {
-    self.modelSelector.enabled = !self.server && !self.downloading;
+    self.modelSelector.enabled = !self.downloading;
     self.startButton.enabled = self.modelReady && !self.server && !self.downloading;
     self.stopButton.enabled = self.server != nil;
     self.downloadButton.enabled = !self.modelReady && !self.server && !self.downloading;
 }
+- (void)syncActiveModelFromBridge {
+    if (self.downloading) return;
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"http://127.0.0.1:11435/api/tags"]];
+    request.timeoutInterval = 1;
+    [[NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        if (error || !data) return;
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![json isKindOfClass:[NSDictionary class]]) return;
+        NSString *active = json[@"active_model"];
+        if (![active isKindOfClass:[NSString class]]) return;
+        NSInteger targetIndex = [active isEqualToString:@"lfm3"] ? 1 : 0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.downloading) return;
+            if (self.modelSelector.indexOfSelectedItem != targetIndex) {
+                [self.modelSelector selectItemAtIndex:targetIndex];
+                if (self.server) {
+                    self.detail.stringValue = [NSString stringWithFormat:@"Active model synced: %@ (127.0.0.1:11435)", active];
+                } else {
+                    [self checkModel];
+                }
+            }
+        });
+    }] resume];
+}
+- (void)pushSelectedModelToBridge {
+    NSString *tag = [self selectedModelTag];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"http://127.0.0.1:11435/api/model"]];
+    request.HTTPMethod = @"POST";
+    request.timeoutInterval = 2;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"model": tag} options:0 error:nil];
+    [[NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!error && http.statusCode == 200) {
+                self.status.stringValue = @"nanos is running";
+                self.detail.stringValue = [NSString stringWithFormat:@"Active model: %@ (127.0.0.1:11435)", tag];
+            } else {
+                self.detail.stringValue = [NSString stringWithFormat:@"%@ is not downloaded yet. Stop nanos to download it.", [self selectedModelLabel]];
+            }
+        });
+    }] resume];
+}
 - (void)modelChanged:(id)sender {
-    if (self.server || self.downloading) return;
+    if (self.downloading) return;
+    if (self.server) {
+        [self pushSelectedModelToBridge];
+        return;
+    }
     [self checkModel];
 }
 - (BOOL)verifyModel:(NSString *)path isLfm3:(BOOL)isLfm3 {
