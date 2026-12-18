@@ -186,7 +186,7 @@ fn build_lfm3_payload(
             "content": "Return valid JSON now with keys \"code\" (complete function signature and full body) and \"explanation\" (one concise sentence). Do not output a stub."
         }));
     }
-    let effective_max = max_tokens.unwrap_or(320).clamp(32, 1024);
+    let effective_max = max_tokens.unwrap_or(480).clamp(32, 1024);
     let mut payload = json!({
         "model": MODEL_LFM3,
         "messages": api_messages,
