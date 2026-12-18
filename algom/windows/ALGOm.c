@@ -26,14 +26,14 @@
 #define WM_APP_UI_UPDATE (WM_APP + 1)
 #define WM_APP_SERVER_EXITED (WM_APP + 2)
 
-static const wchar_t *MODEL_NAME = L"qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
+static const wchar_t *MODEL_NAME = L"LFM3-1.7B-QAD-Q4_0.gguf";
 static const wchar_t *MODEL_URL =
-    L"https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/"
-    L"qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
+    L"https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/"
+    L"LFM3-1.7B-QAD-Q4_0.gguf";
 static const wchar_t *SHA_A =
-    L"cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046";
+    L"43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452";
 static const wchar_t *SHA_B =
-    L"29d8c98fa6b098e200069bfb88b9508dc3e85586d20cba59f8dda9a808165104";
+    L"3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4";
 
 typedef struct {
     wchar_t status[128];
@@ -180,7 +180,7 @@ static void run_check_model_sync(void) {
     if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
         post_ui_update(
             L"Model not installed",
-            L"Download Qwen 2.5 Coder 1.5B once to use nanos.",
+            L"Download Liquid AI LFM3 1.7B once to use ALGO(m).",
             0,
             false,
             false,
@@ -193,7 +193,7 @@ static void run_check_model_sync(void) {
     post_ui_update(
         verified ? L"Ready to start" : L"Model verification failed",
         verified
-            ? L"Qwen 2.5 Coder 1.5B is installed locally."
+            ? L"Liquid AI LFM3 1.7B is installed locally."
             : L"Remove the invalid model file before downloading again.",
         0,
         false,
@@ -460,7 +460,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SendMessageW(g_progress, PBM_SETPOS, 0, 0);
                 ShowWindow(g_progress, SW_SHOW);
                 SetWindowTextW(g_status, L"Downloading model...");
-                SetWindowTextW(g_detail, L"Qwen 2.5 Coder 1.5B is about 1.1 GB.");
+                SetWindowTextW(g_detail, L"Liquid AI LFM3 1.7B is about 1.0 GB.");
                 HANDLE th = CreateThread(NULL, 0, download_model_worker, NULL, 0, NULL);
                 if (th) CloseHandle(th);
             }

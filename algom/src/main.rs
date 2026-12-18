@@ -61,10 +61,27 @@ fn lfm3_http_agent() -> &'static ureq::Agent {
 }
 
 fn find_llama_server_bin() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
     if let Ok(explicit) = env::var("LLAMA_SERVER_BIN") {
         let p = PathBuf::from(explicit);
         if p.is_file() {
             return Some(p);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for candidate in [
+                exe_dir.join("llama-cpp").join(bin_name),
+                exe_dir.join(bin_name),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
         }
     }
     let home = env::var_os("HOME")
@@ -73,13 +90,13 @@ fn find_llama_server_bin() -> Option<PathBuf> {
     let llama_root = home.join(".nanos").join("llama-cpp");
     if let Ok(entries) = std::fs::read_dir(&llama_root) {
         for entry in entries.flatten() {
-            let candidate = entry.path().join("llama-server");
+            let candidate = entry.path().join(bin_name);
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
-    let direct = llama_root.join("llama-server");
+    let direct = llama_root.join(bin_name);
     if direct.is_file() {
         return Some(direct);
     }
@@ -105,10 +122,29 @@ fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::
         )
     })?;
     let bin = find_llama_server_bin().ok_or_else(|| {
-        anyhow::anyhow!("llama-server binary not found in ~/.nanos/llama-cpp (required for lfm3)")
+        anyhow::anyhow!("llama-server binary not found in ALGO(m) bundle or ~/.nanos/llama-cpp (required for lfm3)")
     })?;
     let lfm3_ctx = context_window.max(6144);
-    let _child = std::process::Command::new(&bin)
+    let mut cmd = std::process::Command::new(&bin);
+    if let Some(parent) = bin.parent() {
+        cmd.current_dir(parent);
+        #[cfg(target_os = "linux")]
+        {
+            let existing = env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let joined = if existing.is_empty() {
+                parent.to_string_lossy().into_owned()
+            } else {
+                format!("{}:{}", parent.display(), existing)
+            };
+            cmd.env("LD_LIBRARY_PATH", joined);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let _child = cmd
         .args([
             "-m",
             &model_path.to_string_lossy(),

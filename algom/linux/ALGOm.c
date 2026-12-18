@@ -17,14 +17,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static const char *MODEL_NAME = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
+static const char *MODEL_NAME = "LFM3-1.7B-QAD-Q4_0.gguf";
 static const char *MODEL_URL =
-    "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/"
-    "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
+    "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/"
+    "LFM3-1.7B-QAD-Q4_0.gguf";
 static const char *SHA_A =
-    "cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046";
+    "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452";
 static const char *SHA_B =
-    "29d8c98fa6b098e200069bfb88b9508dc3e85586d20cba59f8dda9a808165104";
+    "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4";
 
 typedef struct {
     GtkWidget *window;
@@ -169,7 +169,7 @@ static gpointer check_model_thread(gpointer data) {
         post_ui_update(
             ctrl,
             "Model not installed",
-            "Download Qwen 2.5 Coder 1.5B once to use nanos.",
+            "Download Liquid AI LFM3 1.7B once to use ALGO(m).",
             0.0,
             false,
             false,
@@ -183,7 +183,7 @@ static gpointer check_model_thread(gpointer data) {
         ctrl,
         verified ? "Ready to start" : "Model verification failed",
         verified
-            ? "Qwen 2.5 Coder 1.5B is installed locally."
+            ? "Liquid AI LFM3 1.7B is installed locally."
             : "Remove the invalid model file before downloading again.",
         0.0,
         false,
@@ -322,7 +322,7 @@ static void on_download_clicked(GtkButton *btn, gpointer data) {
     update_buttons(ctrl);
     gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(ctrl->progress_bar), 0.0);
     gtk_widget_show(ctrl->progress_bar);
-    set_status(ctrl, "Downloading model...", "Qwen 2.5 Coder 1.5B is about 1.1 GB.");
+    set_status(ctrl, "Downloading model...", "Liquid AI LFM3 1.7B is about 1.0 GB.");
     g_thread_unref(g_thread_new("download-model", download_model_thread, ctrl));
 }
 
