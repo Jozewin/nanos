@@ -84,7 +84,10 @@ jobs:
         shell: pwsh
         env:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+          CARGO_HOME: "C:\\c"
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
+          git config --global core.longpaths true
           ./algom/windows/build-windows.ps1
           Compress-Archive -Path algom/windows/dist/ALGOm/* -DestinationPath ALGOm-windows-x86_64.zip -Force
       - name: Upload Windows artifact
