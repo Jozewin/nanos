@@ -107,7 +107,7 @@ fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::
     let bin = find_llama_server_bin().ok_or_else(|| {
         anyhow::anyhow!("llama-server binary not found in ~/.nanos/llama-cpp (required for lfm3)")
     })?;
-    let lfm3_ctx = context_window.min(4096);
+    let lfm3_ctx = context_window.max(6144);
     let _child = std::process::Command::new(&bin)
         .args([
             "-m",
@@ -204,6 +204,20 @@ fn build_lfm3_payload(
     payload
 }
 
+fn trim_messages_for_retry(messages: &[(String, String)]) -> Vec<(String, String)> {
+    if messages.len() <= 2 {
+        return messages.to_vec();
+    }
+    let mut trimmed = Vec::with_capacity(2);
+    if let Some(first) = messages.first() {
+        trimmed.push(first.clone());
+    }
+    if let Some(last) = messages.last() {
+        trimmed.push(last.clone());
+    }
+    trimmed
+}
+
 fn call_lfm3_chat(
     messages: &[(String, String)],
     structured: bool,
@@ -211,10 +225,16 @@ fn call_lfm3_chat(
     temperature: Option<f32>,
 ) -> anyhow::Result<(String, String, u64, u64)> {
     let payload = build_lfm3_payload(messages, structured, false, max_tokens, temperature);
-    let resp: serde_json::Value = lfm3_http_agent()
-        .post(LFM3_SERVER_URL)
-        .send_json(payload)?
-        .into_json()?;
+    let response = match lfm3_http_agent().post(LFM3_SERVER_URL).send_json(payload) {
+        Ok(r) => r,
+        Err(_) if messages.len() > 2 => {
+            let compact = trim_messages_for_retry(messages);
+            let retry_payload = build_lfm3_payload(&compact, structured, false, max_tokens, temperature);
+            lfm3_http_agent().post(LFM3_SERVER_URL).send_json(retry_payload)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let resp: serde_json::Value = response.into_json()?;
     let content = resp["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("")
@@ -236,9 +256,15 @@ fn call_lfm3_chat_stream(
     cancel_flag: &Arc<AtomicBool>,
 ) -> anyhow::Result<(String, u64, u64)> {
     let payload = build_lfm3_payload(messages, false, true, max_tokens, temperature);
-    let resp = lfm3_http_agent()
-        .post(LFM3_SERVER_URL)
-        .send_json(payload)?;
+    let resp = match lfm3_http_agent().post(LFM3_SERVER_URL).send_json(payload) {
+        Ok(r) => r,
+        Err(_) if messages.len() > 2 => {
+            let compact = trim_messages_for_retry(messages);
+            let retry_payload = build_lfm3_payload(&compact, false, true, max_tokens, temperature);
+            lfm3_http_agent().post(LFM3_SERVER_URL).send_json(retry_payload)?
+        }
+        Err(e) => return Err(e.into()),
+    };
     let reader = BufReader::new(resp.into_reader());
     let mut finish = "stop".to_string();
     let mut gen_tokens: u64 = 0;
