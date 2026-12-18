@@ -20,7 +20,7 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc as std_mpsc,
     },
@@ -35,6 +35,17 @@ const FILE_STANDARD: &str = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
 const FILE_LFM3: &str = "LFM3-1.7B-Q4_K_M.gguf";
 const FILE_FAST: &str = "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf";
 const LFM3_SERVER_URL: &str = "http://127.0.0.1:11436/v1/chat/completions";
+
+fn lfm3_http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(2))
+            .timeout_read(std::time::Duration::from_secs(60))
+            .timeout_write(std::time::Duration::from_secs(10))
+            .build()
+    })
+}
 
 fn find_llama_server_bin() -> Option<PathBuf> {
     if let Ok(explicit) = env::var("LLAMA_SERVER_BIN") {
@@ -63,8 +74,10 @@ fn find_llama_server_bin() -> Option<PathBuf> {
 }
 
 fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::Result<()> {
-    if ureq::get("http://127.0.0.1:11436/health")
-        .timeout(std::time::Duration::from_millis(500))
+    let agent = lfm3_http_agent();
+    if agent
+        .get("http://127.0.0.1:11436/health")
+        .timeout(std::time::Duration::from_millis(400))
         .call()
         .is_ok()
     {
@@ -79,6 +92,7 @@ fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::
     let bin = find_llama_server_bin().ok_or_else(|| {
         anyhow::anyhow!("llama-server binary not found in ~/.nanos/llama-cpp (required for lfm3)")
     })?;
+    let lfm3_ctx = context_window.min(4096);
     let _child = std::process::Command::new(&bin)
         .args([
             "-m",
@@ -88,11 +102,15 @@ fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::
             "--port",
             "11436",
             "-c",
-            &context_window.to_string(),
+            &lfm3_ctx.to_string(),
             "-ngl",
             "99",
             "-fa",
             "on",
+            "-ctk",
+            "q8_0",
+            "-ctv",
+            "q8_0",
             "-np",
             "1",
             "-b",
@@ -101,6 +119,7 @@ fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::
             "512",
             "--cache-reuse",
             "256",
+            "--no-webui",
             "--reasoning-budget",
             "0",
             "--chat-template-kwargs",
@@ -110,12 +129,25 @@ fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::
         .stderr(std::process::Stdio::null())
         .spawn()?;
     for _ in 0..40 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        if ureq::get("http://127.0.0.1:11436/health")
-            .timeout(std::time::Duration::from_millis(500))
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if agent
+            .get("http://127.0.0.1:11436/health")
+            .timeout(std::time::Duration::from_millis(400))
             .call()
             .is_ok()
         {
+            // Warm up Metal/CPU kernels with a 1-token prompt so the first learner turn is instant.
+            let _ = agent
+                .post(LFM3_SERVER_URL)
+                .timeout(std::time::Duration::from_secs(10))
+                .send_json(json!({
+                    "model": MODEL_LFM3,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 1,
+                    "temperature": 0.0,
+                    "cache_prompt": true,
+                    "chat_template_kwargs": {"enable_thinking": false}
+                }));
             return Ok(());
         }
     }
@@ -164,8 +196,8 @@ fn call_lfm3_chat(
     temperature: Option<f32>,
 ) -> anyhow::Result<(String, String, u64, u64)> {
     let payload = build_lfm3_payload(messages, structured, false, max_tokens, temperature);
-    let resp: serde_json::Value = ureq::post(LFM3_SERVER_URL)
-        .timeout(std::time::Duration::from_secs(60))
+    let resp: serde_json::Value = lfm3_http_agent()
+        .post(LFM3_SERVER_URL)
         .send_json(payload)?
         .into_json()?;
     let content = resp["choices"][0]["message"]["content"]
@@ -189,8 +221,8 @@ fn call_lfm3_chat_stream(
     cancel_flag: &Arc<AtomicBool>,
 ) -> anyhow::Result<(String, u64, u64)> {
     let payload = build_lfm3_payload(messages, false, true, max_tokens, temperature);
-    let resp = ureq::post(LFM3_SERVER_URL)
-        .timeout(std::time::Duration::from_secs(60))
+    let resp = lfm3_http_agent()
+        .post(LFM3_SERVER_URL)
         .send_json(payload)?;
     let reader = BufReader::new(resp.into_reader());
     let mut finish = "stop".to_string();
