@@ -64,11 +64,6 @@ jobs:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
         run: |
           sh algom/linux/build-linux.sh
-          mkdir -p /tmp/llama-linux algom/linux/dist/ALGOm/llama-cpp
-          curl -fL "https://github.com/ggml-org/llama.cpp/releases/download/b13435/llama-b13435-bin-ubuntu-x64.tar.gz" -o /tmp/llama-linux/llama.tar.gz
-          tar -xzf /tmp/llama-linux/llama.tar.gz -C /tmp/llama-linux
-          find /tmp/llama-linux -maxdepth 3 \( -name "llama-server" -o -name "*.so*" \) -exec cp -a {} algom/linux/dist/ALGOm/llama-cpp/ \;
-          chmod 755 algom/linux/dist/ALGOm/llama-cpp/llama-server
           tar -C algom/linux/dist/ALGOm -czf ALGOm-linux-x86_64.tar.gz .
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
@@ -91,13 +86,6 @@ jobs:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
         run: |
           ./algom/windows/build-windows.ps1
-          $llamaZip = "$env:TEMP\llama-win.zip"
-          $llamaTmp = "$env:TEMP\llama-win"
-          Invoke-WebRequest -Uri "https://github.com/ggml-org/llama.cpp/releases/download/b13435/llama-b13435-bin-win-cpu-x64.zip" -OutFile $llamaZip
-          Expand-Archive -Path $llamaZip -DestinationPath $llamaTmp -Force
-          $llamaDest = "algom/windows/dist/ALGOm/llama-cpp"
-          New-Item -ItemType Directory -Path $llamaDest -Force | Out-Null
-          Get-ChildItem -Path $llamaTmp -Recurse -File | Where-Object { $_.Name -eq "llama-server.exe" -or $_.Extension -eq ".dll" } | Copy-Item -Destination $llamaDest -Force
           Compress-Archive -Path algom/windows/dist/ALGOm/* -DestinationPath ALGOm-windows-x86_64.zip -Force
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4

@@ -168,43 +168,48 @@ impl LlmEngine {
                     ctx_params = ctx_params.with_n_threads_batch(n_cpu_threads_batch);
                     // Disable internal perf timing collection to reduce overhead
                     ctx_params = ctx_params.with_no_perf(true);
-                    // Keep KV cache as F16 — quantization overhead hurts small models
-                    ctx_params = ctx_params.with_type_k(KvCacheType::F16);
-                    ctx_params = ctx_params.with_type_v(KvCacheType::F16);
+                    // Use Q8_0 KV cache with Flash Attention on GPU/Metal to halve KV memory bandwidth; F16 on CPU.
+                    if gpu_layers > 0 {
+                        ctx_params = ctx_params.with_type_k(KvCacheType::Q8_0);
+                        ctx_params = ctx_params.with_type_v(KvCacheType::Q8_0);
+                    } else {
+                        ctx_params = ctx_params.with_type_k(KvCacheType::F16);
+                        ctx_params = ctx_params.with_type_v(KvCacheType::F16);
+                    }
 
                     let mut ctx = model
                         .new_context(&backend, ctx_params)
                         .expect("Failed to create persistent context");
+                    let vocab = model.vocab();
 
-                    // Pre-allocate batch for reuse
+                    // Pre-allocate batch and token decode buffer for zero-alloc generation
                     let mut batch =
                         llama_cpp_2::llama_batch::LlamaBatch::new(batch_cap as usize, 1);
                     let mut prev_tokens: Vec<llama_cpp_2::token::LlamaToken> = Vec::new();
+                    let mut piece_buf: Vec<u8> = Vec::with_capacity(64);
                     let mut last_was_json = false;
                     let mut last_generation_aborted = false;
                     let mut turns_since_full_reset: u32 = 0;
 
                     info!(
-                        "Background thread: Persistent context created (ctx={}, batch={}, threads={}/{}, flash_attn={}, kv=F16).",
+                        "Background thread: Persistent context created (ctx={}, batch={}, threads={}/{}, flash_attn={}, kv={}).",
                         context_window,
                         batch_cap,
                         n_cpu_threads,
                         n_cpu_threads_batch,
-                        if gpu_layers > 0 { "enabled" } else { "cpu-standard" }
+                        if gpu_layers > 0 { "enabled" } else { "cpu-standard" },
+                        if gpu_layers > 0 { "Q8_0" } else { "F16" }
                     );
 
                     // Touch mmap'd weight tensors once at startup so the first user query skips disk page faults.
-                    if let Ok(warm_tokens) =
-                        model.str_to_token("hi", llama_cpp_2::model::AddBos::Always)
-                    {
-                        if let Some(&first_tok) = warm_tokens.first() {
-                            batch.clear();
-                            if batch.add(first_tok, 0, &[0], false).is_ok() {
-                                let _ = ctx.decode(&mut batch);
-                            }
-                            batch.clear();
-                            ctx.clear_kv_cache();
+                    let warm_tokens = vocab.tokenize(b"hi", true, true);
+                    if let Some(&first_tok) = warm_tokens.first() {
+                        batch.clear();
+                        if batch.add(first_tok, 0, &[0], false).is_ok() {
+                            let _ = ctx.decode(&mut batch);
                         }
+                        batch.clear();
+                        ctx.clear_kv_cache();
                     }
 
                     for req in rx {
@@ -251,26 +256,22 @@ impl LlmEngine {
 
                         info!("Background thread: LLM received native prompt from WASM queue.");
 
-                        let all_tokens = match model
-                            .str_to_token(&req.prompt, llama_cpp_2::model::AddBos::Always)
-                        {
-                            Ok(t) if !t.is_empty() => t,
-                            _ => {
-                                ctx.clear_kv_cache();
-                                prev_tokens.clear();
-                                turns_since_full_reset = 0;
-                                last_generation_aborted = true;
-                                let _ = req.reply.send(LlmResponse {
-                                    stop_reason: "error",
-                                    response: String::new(),
-                                    prompt_tokens: 0,
-                                    gen_tokens: 0,
-                                    prompt_eval_ms: 0.0,
-                                    gen_ms: 0.0,
-                                });
-                                continue;
-                            }
-                        };
+                        let all_tokens = vocab.tokenize(req.prompt.as_bytes(), true, true);
+                        if all_tokens.is_empty() {
+                            ctx.clear_kv_cache();
+                            prev_tokens.clear();
+                            turns_since_full_reset = 0;
+                            last_generation_aborted = true;
+                            let _ = req.reply.send(LlmResponse {
+                                stop_reason: "error",
+                                response: String::new(),
+                                prompt_tokens: 0,
+                                gen_tokens: 0,
+                                prompt_eval_ms: 0.0,
+                                gen_ms: 0.0,
+                            });
+                            continue;
+                        }
 
                         // Use all available context for the prompt and generation.
                         // At least one position must remain for a generated token.
@@ -399,6 +400,7 @@ impl LlmEngine {
                         }
                         if (repeat_penalty - 1.0).abs() >= 0.005 {
                             sampler_chain.push(llama_cpp_2::sampling::LlamaSampler::penalties(
+                                vocab.n_tokens(),
                                 if req.json { 64 } else { 192 },
                                 repeat_penalty,
                                 0.0,
@@ -418,13 +420,14 @@ impl LlmEngine {
                         ));
 
                         // ── GENERATION LOOP: Maximum throughput path ──
+                        piece_buf.clear();
                         while generated_tokens < max_gen_tokens {
                             if is_cancelled() {
                                 stop_reason = "cancelled";
                                 break;
                             }
                             let logit_idx = batch.n_tokens() - 1;
-                            let logits = ctx.get_logits_ith(logit_idx);
+                            let logits = ctx.logits_ith(logit_idx);
                             let best_id = match sampler.as_mut() {
                                 Some(sampler) => {
                                     if logits.first().is_some_and(|v| v.is_nan()) {
@@ -445,28 +448,31 @@ impl LlmEngine {
                                 }
                             };
 
-                            if model.is_eog_token(best_id) {
+                            if vocab.is_eog(best_id) {
                                 stop_reason = "stop";
                                 break;
                             }
 
-                            // Detokenize
-                            let mut buf_size = 32;
-                            let piece = loop {
-                                match model.token_to_piece_bytes(best_id, buf_size, true, None) {
-                                    Ok(bytes) => {
-                                        break String::from_utf8_lossy(&bytes).into_owned();
-                                    }
-                                    Err(
-                                        llama_cpp_2::TokenToStringError::InsufficientBufferSpace(
-                                            needed,
-                                        ),
-                                    ) => {
-                                        buf_size = (-needed) as usize;
-                                    }
-                                    Err(_) => {
-                                        break String::new();
-                                    }
+                            // Zero-alloc detokenize with UTF-8 boundary buffering
+                            vocab.token_to_piece_into(best_id, &mut piece_buf, true, None);
+                            let piece = match std::str::from_utf8(&piece_buf) {
+                                Ok(s) => {
+                                    let out = s.to_string();
+                                    piece_buf.clear();
+                                    out
+                                }
+                                Err(e) => {
+                                    let valid_up_to = e.valid_up_to();
+                                    let out = if valid_up_to > 0 {
+                                        let s = std::str::from_utf8(&piece_buf[..valid_up_to])
+                                            .unwrap_or("")
+                                            .to_string();
+                                        piece_buf.drain(..valid_up_to);
+                                        s
+                                    } else {
+                                        String::new()
+                                    };
+                                    out
                                 }
                             };
                             if let Some(stream_tx) = &req.stream {

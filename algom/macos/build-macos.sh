@@ -35,16 +35,6 @@ PLIST
 cargo_target=${CARGO_TARGET_DIR:-"$bridge_dir/target"}
 cp "$cargo_target/release/algo-nanos-bridge" "$app_path/Contents/Resources/algo-nanos-bridge"
 cp "$bridge_dir/assets/ALGOm.icns" "$app_path/Contents/Resources/ALGOm.icns"
-llama_src="${LLAMA_CPP_DIR:-$HOME/.nanos/llama-cpp/llama-b13435}"
-if [ -x "$llama_src/llama-server" ]; then
-  mkdir -p "$app_path/Contents/Resources/llama-cpp"
-  cp -a "$llama_src/llama-server" "$app_path/Contents/Resources/llama-cpp/"
-  for lib in "$llama_src"/libggml*.dylib "$llama_src"/libllama.1*.dylib "$llama_src"/libllama.dylib "$llama_src"/libllama-common*.dylib "$llama_src"/libllama-server-impl.dylib "$llama_src"/libmtmd*.dylib; do
-    if [ -e "$lib" ] || [ -L "$lib" ]; then
-      cp -a "$lib" "$app_path/Contents/Resources/llama-cpp/"
-    fi
-  done
-fi
 clang -fno-modules -fobjc-arc -Wno-deprecated-declarations -framework Cocoa "$script_dir/ALGOm.m" -o "$app_path/Contents/MacOS/ALGOm"
 codesign --force --deep --sign - "$app_path" >/dev/null
 printf 'Built %s\n' "$app_path"

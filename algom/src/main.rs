@@ -17,10 +17,9 @@ use serde_json::json;
 use std::{
     convert::Infallible,
     env,
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc as std_mpsc,
     },
@@ -47,334 +46,197 @@ fn resolve_lfm3_model_path(model_dir: &Path) -> Option<PathBuf> {
     }
     None
 }
-const LFM3_SERVER_URL: &str = "http://127.0.0.1:11436/v1/chat/completions";
 
-fn lfm3_http_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(std::time::Duration::from_secs(2))
-            .timeout_read(std::time::Duration::from_secs(60))
-            .timeout_write(std::time::Duration::from_secs(10))
-            .build()
-    })
+fn render_lfm3_tool_calls(tool_calls: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    for (idx, tc) in tool_calls.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n\n");
+        }
+        let func = tc.get("function").unwrap_or(tc);
+        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        out.push_str("<tool_call>\n<function=");
+        out.push_str(name);
+        out.push_str(">\n");
+        let parsed_args = match func.get("arguments") {
+            Some(serde_json::Value::Object(map)) => Some(map.clone()),
+            Some(serde_json::Value::String(s)) => {
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s).ok()
+            }
+            _ => None,
+        };
+        if let Some(map) = parsed_args {
+            for (k, v) in map {
+                out.push_str("<parameter=");
+                out.push_str(&k);
+                out.push_str(">\n");
+                match v {
+                    serde_json::Value::String(s) => out.push_str(&s),
+                    other => out.push_str(&other.to_string()),
+                }
+                out.push_str("\n</parameter>\n");
+            }
+        }
+        out.push_str("</function>\n</tool_call>");
+    }
+    out
 }
 
-fn find_llama_server_bin() -> Option<PathBuf> {
-    let bin_name = if cfg!(windows) {
-        "llama-server.exe"
+fn format_chat_prompt(
+    active_model: &str,
+    messages: &[Message],
+    tools: Option<&[serde_json::Value]>,
+    structured: bool,
+) -> String {
+    let mut prompt = String::with_capacity(2048);
+    if active_model == MODEL_LFM3 {
+        let mut sys_prompt = String::new();
+        let mut rest = messages;
+        if let Some(first) = messages.first() {
+            if first.role == "system" {
+                sys_prompt.push_str(&first.content);
+                rest = &messages[1..];
+            }
+        }
+        if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
+            let mut lines = Vec::with_capacity(tool_list.len());
+            for tool in tool_list {
+                let fn_obj = tool.get("function").unwrap_or(tool);
+                lines.push(fn_obj.to_string());
+            }
+            if !lines.is_empty() {
+                if !sys_prompt.is_empty() {
+                    sys_prompt.push_str("\n\n");
+                }
+                sys_prompt.push_str("<tools>\n");
+                sys_prompt.push_str(&lines.join("\n"));
+                sys_prompt.push_str("\n</tools>");
+            }
+        }
+        if !sys_prompt.is_empty() {
+            prompt.push_str("<|im_start|>system\n");
+            prompt.push_str(&sys_prompt);
+            prompt.push_str("<|im_end|>\n");
+        }
+        for message in rest {
+            match message.role.as_str() {
+                "assistant" => {
+                    prompt.push_str("<|im_start|>assistant\n<think></think>");
+                    let cleaned = if let Some(idx) = message.content.rfind("</think>") {
+                        message.content[idx + "</think>".len()..].trim()
+                    } else {
+                        message.content.as_str()
+                    };
+                    prompt.push_str(cleaned);
+                    if let Some(ref tcs) = message.tool_calls {
+                        if !tcs.is_empty() {
+                            prompt.push_str(&render_lfm3_tool_calls(tcs));
+                        }
+                    }
+                    prompt.push_str("<|im_end|>\n");
+                }
+                "tool" => {
+                    prompt.push_str("<|im_start|>tool\n");
+                    if message.content.contains("<tool_response>") {
+                        prompt.push_str(&message.content);
+                    } else {
+                        prompt.push_str("<tool_response>\n");
+                        prompt.push_str(&message.content);
+                        prompt.push_str("\n</tool_response>");
+                    }
+                    prompt.push_str("<|im_end|>\n");
+                }
+                other => {
+                    prompt.push_str("<|im_start|>");
+                    prompt.push_str(other);
+                    prompt.push('\n');
+                    prompt.push_str(&message.content);
+                    prompt.push_str("<|im_end|>\n");
+                }
+            }
+        }
+        if structured {
+            prompt.push_str("<|im_start|>user\nReturn valid JSON now with keys \"code\" (complete function signature and full body) and \"explanation\" (one concise sentence). Do not output a stub.<|im_end|>\n");
+        }
+        prompt.push_str("<|im_start|>assistant\n<think></think>");
     } else {
-        "llama-server"
+        for message in messages {
+            prompt.push_str("<|im_start|>");
+            prompt.push_str(&message.role);
+            prompt.push('\n');
+            prompt.push_str(&message.content);
+            prompt.push_str("<|im_end|>\n");
+        }
+        if structured {
+            prompt.push_str("<|im_start|>user\nReturn valid JSON now with keys \"code\" (complete function signature and full body) and \"explanation\" (one concise sentence). Do not output a stub.\n<|im_end|>\n");
+        }
+        prompt.push_str("<|im_start|>assistant\n");
+    }
+    prompt
+}
+
+fn parse_lfm3_output(raw: &str) -> (String, Option<Vec<serde_json::Value>>) {
+    let trimmed = if let Some(idx) = raw.rfind("</think>") {
+        raw[idx + "</think>".len()..].trim()
+    } else {
+        raw.trim()
     };
-    if let Ok(explicit) = env::var("LLAMA_SERVER_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            for candidate in [
-                exe_dir.join("llama-cpp").join(bin_name),
-                exe_dir.join(bin_name),
-            ] {
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)?;
-    let llama_root = home.join(".nanos").join("llama-cpp");
-    if let Ok(entries) = std::fs::read_dir(&llama_root) {
-        for entry in entries.flatten() {
-            let candidate = entry.path().join(bin_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let direct = llama_root.join(bin_name);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    None
-}
-
-fn ensure_lfm3_server_running(model_dir: &Path, context_window: u32) -> anyhow::Result<()> {
-    let agent = lfm3_http_agent();
-    if agent
-        .get("http://127.0.0.1:11436/health")
-        .timeout(std::time::Duration::from_millis(400))
-        .call()
-        .is_ok()
-    {
-        return Ok(());
-    }
-    let model_path = resolve_lfm3_model_path(model_dir).ok_or_else(|| {
-        anyhow::anyhow!(
-            "LFM3 model file not found in {} (expected {} or {})",
-            model_dir.display(),
-            FILE_LFM3,
-            FILE_LFM3_FALLBACK
-        )
-    })?;
-    let bin = find_llama_server_bin().ok_or_else(|| {
-        anyhow::anyhow!("llama-server binary not found in ALGO(m) bundle or ~/.nanos/llama-cpp (required for lfm3)")
-    })?;
-    let lfm3_ctx = context_window.max(6144);
-    let mut cmd = std::process::Command::new(&bin);
-    if let Some(parent) = bin.parent() {
-        cmd.current_dir(parent);
-        #[cfg(target_os = "linux")]
-        {
-            let existing = env::var("LD_LIBRARY_PATH").unwrap_or_default();
-            let joined = if existing.is_empty() {
-                parent.to_string_lossy().into_owned()
-            } else {
-                format!("{}:{}", parent.display(), existing)
-            };
-            cmd.env("LD_LIBRARY_PATH", joined);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let _child = cmd
-        .args([
-            "-m",
-            &model_path.to_string_lossy(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "11436",
-            "-c",
-            &lfm3_ctx.to_string(),
-            "-ngl",
-            "99",
-            "-fa",
-            "on",
-            "-ctk",
-            "q8_0",
-            "-ctv",
-            "q8_0",
-            "-np",
-            "1",
-            "-b",
-            "1024",
-            "-ub",
-            "512",
-            "--cache-reuse",
-            "256",
-            "--no-webui",
-            "--jinja",
-            "--reasoning-budget",
-            "0",
-            "--chat-template-kwargs",
-            r#"{"enable_thinking":false}"#,
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-    for _ in 0..40 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if agent
-            .get("http://127.0.0.1:11436/health")
-            .timeout(std::time::Duration::from_millis(400))
-            .call()
-            .is_ok()
-        {
-            // Warm up Metal/CPU kernels with a 1-token prompt so the first learner turn is instant.
-            let _ = agent
-                .post(LFM3_SERVER_URL)
-                .timeout(std::time::Duration::from_secs(10))
-                .send_json(json!({
-                    "model": MODEL_LFM3,
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "max_tokens": 1,
-                    "temperature": 0.0,
-                    "cache_prompt": true,
-                    "chat_template_kwargs": {"enable_thinking": false}
-                }));
-            return Ok(());
-        }
-    }
-    anyhow::bail!("Timed out waiting for lfm3 llama-server on 127.0.0.1:11436")
-}
-
-fn serialize_lfm3_messages(messages: &[Message]) -> Vec<serde_json::Value> {
-    messages
-        .iter()
-        .map(|m| {
-            let mut obj = json!({"role": m.role, "content": m.content});
-            if let Some(ref tc) = m.tool_calls {
-                obj["tool_calls"] = json!(tc);
-            }
-            if let Some(ref id) = m.tool_call_id {
-                obj["tool_call_id"] = json!(id);
-            }
-            if let Some(ref name) = m.name {
-                obj["name"] = json!(name);
-            }
-            obj
-        })
-        .collect()
-}
-
-fn build_lfm3_payload(
-    messages: &[Message],
-    tools: Option<&[serde_json::Value]>,
-    structured: bool,
-    stream: bool,
-    max_tokens: Option<usize>,
-    temperature: Option<f32>,
-) -> serde_json::Value {
-    let mut api_messages = serialize_lfm3_messages(messages);
-    if structured {
-        api_messages.push(json!({
-            "role": "user",
-            "content": "Return valid JSON now with keys \"code\" (complete function signature and full body) and \"explanation\" (one concise sentence). Do not output a stub."
-        }));
-    }
-    let effective_max = max_tokens.unwrap_or(480).clamp(32, 1024);
-    let mut payload = json!({
-        "model": MODEL_LFM3,
-        "messages": api_messages,
-        "stream": stream,
-        "cache_prompt": true,
-        "max_tokens": effective_max,
-        "temperature": temperature.unwrap_or(0.1),
-        "top_k": 50,
-        "repeat_penalty": 1.1,
-        "chat_template_kwargs": {"enable_thinking": false},
-    });
-    if let Some(t) = tools.filter(|t| !t.is_empty()) {
-        payload["tools"] = json!(t);
-        payload["tool_choice"] = json!("auto");
-    }
-    if structured {
-        payload["response_format"] = json!({"type": "json_object"});
-    }
-    payload
-}
-
-fn trim_messages_for_retry(messages: &[Message]) -> Vec<Message> {
-    if messages.len() <= 2 {
-        return messages.to_vec();
-    }
-    let mut trimmed = Vec::with_capacity(2);
-    if let Some(first) = messages.first() {
-        trimmed.push(first.clone());
-    }
-    if let Some(last) = messages.last() {
-        trimmed.push(last.clone());
-    }
-    trimmed
-}
-
-fn call_lfm3_chat(
-    messages: &[Message],
-    tools: Option<&[serde_json::Value]>,
-    structured: bool,
-    max_tokens: Option<usize>,
-    temperature: Option<f32>,
-) -> anyhow::Result<(String, Option<Vec<serde_json::Value>>, String, u64, u64)> {
-    let payload = build_lfm3_payload(messages, tools, structured, false, max_tokens, temperature);
-    let response = match lfm3_http_agent().post(LFM3_SERVER_URL).send_json(payload) {
-        Ok(r) => r,
-        Err(_) if messages.len() > 2 => {
-            let compact = trim_messages_for_retry(messages);
-            let retry_payload =
-                build_lfm3_payload(&compact, tools, structured, false, max_tokens, temperature);
-            lfm3_http_agent().post(LFM3_SERVER_URL).send_json(retry_payload)?
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let resp: serde_json::Value = response.into_json()?;
-    let msg = &resp["choices"][0]["message"];
-    let content = msg["content"].as_str().unwrap_or("").to_string();
-    let tool_calls = msg["tool_calls"]
-        .as_array()
-        .filter(|arr| !arr.is_empty())
-        .cloned();
-    let finish = resp["choices"][0]["finish_reason"]
-        .as_str()
-        .unwrap_or("stop")
-        .to_string();
-    let gen_tokens = resp["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-    let prompt_tokens = resp["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-    Ok((content, tool_calls, finish, gen_tokens, prompt_tokens))
-}
-
-fn call_lfm3_chat_stream(
-    messages: &[Message],
-    max_tokens: Option<usize>,
-    temperature: Option<f32>,
-    tx: &mpsc::UnboundedSender<String>,
-    cancel_flag: &Arc<AtomicBool>,
-) -> anyhow::Result<(String, u64, u64)> {
-    let payload = build_lfm3_payload(messages, None, false, true, max_tokens, temperature);
-    let resp = match lfm3_http_agent().post(LFM3_SERVER_URL).send_json(payload) {
-        Ok(r) => r,
-        Err(_) if messages.len() > 2 => {
-            let compact = trim_messages_for_retry(messages);
-            let retry_payload =
-                build_lfm3_payload(&compact, None, false, true, max_tokens, temperature);
-            lfm3_http_agent().post(LFM3_SERVER_URL).send_json(retry_payload)?
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let reader = BufReader::new(resp.into_reader());
-    let mut finish = "stop".to_string();
-    let mut gen_tokens: u64 = 0;
-    let mut prompt_tokens: u64 = 0;
-    for line in reader.lines() {
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Ok(("cancelled".to_string(), gen_tokens, prompt_tokens));
-        }
-        let Ok(line) = line else { break };
-        let trimmed = line.trim();
-        let Some(data) = trimmed.strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
+    let mut text_parts = String::new();
+    let mut tool_calls = Vec::new();
+    let mut cursor = trimmed;
+    while let Some(start) = cursor.find("<tool_call>") {
+        text_parts.push_str(&cursor[..start]);
+        let after_open = &cursor[start + "<tool_call>".len()..];
+        let Some(end) = after_open.find("</tool_call>") else {
             break;
-        }
-        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
-            continue;
         };
-        if let Some(delta) = chunk["choices"][0]["delta"]["content"].as_str() {
-            if !delta.is_empty() {
-                gen_tokens += 1;
-                let ndjson = format!(
-                    "{}\n",
-                    json!({"model": MODEL_LFM3, "message": {"role": "assistant", "content": delta}, "done": false})
-                );
-                if tx.send(ndjson).is_err() {
-                    break;
+        let block = &after_open[..end];
+        cursor = &after_open[end + "</tool_call>".len()..];
+        if let Some(fn_start) = block.find("<function=") {
+            let after_fn = &block[fn_start + "<function=".len()..];
+            if let Some(gt) = after_fn.find('>') {
+                let fn_name = after_fn[..gt].trim();
+                let body = &after_fn[gt + 1..];
+                let body = body.split("</function>").next().unwrap_or(body);
+                let mut args = serde_json::Map::new();
+                let mut p_cur = body;
+                while let Some(p_start) = p_cur.find("<parameter=") {
+                    let after_p = &p_cur[p_start + "<parameter=".len()..];
+                    let Some(p_gt) = after_p.find('>') else {
+                        break;
+                    };
+                    let p_name = after_p[..p_gt].trim();
+                    let p_val_rest = &after_p[p_gt + 1..];
+                    let Some(p_end) = p_val_rest.find("</parameter>") else {
+                        break;
+                    };
+                    let p_val_raw = p_val_rest[..p_end].trim();
+                    let val = serde_json::from_str::<serde_json::Value>(p_val_raw)
+                        .unwrap_or_else(|_| serde_json::Value::String(p_val_raw.to_string()));
+                    args.insert(p_name.to_string(), val);
+                    p_cur = &p_val_rest[p_end + "</parameter>".len()..];
+                }
+                if !fn_name.is_empty() {
+                    tool_calls.push(json!({
+                        "id": format!("call_{}", tool_calls.len()),
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "arguments": serde_json::Value::Object(args),
+                        }
+                    }));
                 }
             }
         }
-        if let Some(reason) = chunk["choices"][0]["finish_reason"].as_str() {
-            if !reason.is_empty() {
-                finish = reason.to_string();
-            }
-        }
-        if let Some(u) = chunk.get("usage") {
-            if let Some(c) = u["completion_tokens"].as_u64() {
-                gen_tokens = c;
-            }
-            if let Some(p) = u["prompt_tokens"].as_u64() {
-                prompt_tokens = p;
-            }
-        }
     }
-    Ok((finish, gen_tokens, prompt_tokens))
+    text_parts.push_str(cursor);
+    let cleaned_text = text_parts.trim().to_string();
+    let calls = if tool_calls.is_empty() {
+        None
+    } else {
+        Some(tool_calls)
+    };
+    (cleaned_text, calls)
 }
 
 struct LoadedModel {
@@ -482,7 +344,12 @@ fn ensure_loaded_model(state: &AppState, requested: &str) -> anyhow::Result<&'st
     if guard.name == target_name && guard.engine.is_some() {
         return Ok(guard.name);
     }
-    let target_path = state.model_dir.join(target_file);
+    let target_path = if target_name == MODEL_LFM3 {
+        resolve_lfm3_model_path(&state.model_dir)
+            .unwrap_or_else(|| state.model_dir.join(target_file))
+    } else {
+        state.model_dir.join(target_file)
+    };
     anyhow::ensure!(
         target_path.is_file(),
         "Requested model file is not installed: {}",
@@ -652,13 +519,10 @@ async fn set_model(
         *guard = target_name;
     }
     persist_active_model(&state.model_dir, target_name);
-    if target_name == MODEL_LFM3 {
-        let model_dir = state.model_dir.clone();
-        let ctx_win = state.context_window;
-        tokio::task::spawn_blocking(move || {
-            let _ = ensure_lfm3_server_running(&model_dir, ctx_win);
-        });
-    }
+    let swap_state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = ensure_loaded_model(&swap_state, target_name);
+    });
     let models: Vec<serde_json::Value> = list_installed_models(&state.model_dir, target_name)
         .into_iter()
         .map(|name| json!({"name": name}))
@@ -741,105 +605,6 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         }
         persist_active_model(&state.model_dir, canonical_name);
     }
-    if requested_model == MODEL_LFM3 {
-        let model_dir = state.model_dir.clone();
-        let ctx_win = state.context_window;
-        let messages = body.messages.clone();
-        let tools = body.tools.clone();
-        let has_tools = tools.as_ref().is_some_and(|t| !t.is_empty());
-        let structured = body.format.is_some();
-        let max_tokens = body
-            .options
-            .as_ref()
-            .and_then(|o| o.num_predict)
-            .filter(|&n| n > 0)
-            .map(|n| n as usize);
-        let temperature = body.options.as_ref().and_then(|o| o.temperature);
-        if body.stream && !structured && !has_tools {
-            let (tx, rx) = mpsc::unbounded_channel::<String>();
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            let worker_cancel = cancel_flag.clone();
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                if let Err(err) = ensure_lfm3_server_running(&model_dir, ctx_win) {
-                    let _ = tx.send(format!(
-                        "{}\n",
-                        json!({"error": format!("LFM3 unavailable: {err}"), "done": true})
-                    ));
-                    return;
-                }
-                match call_lfm3_chat_stream(&messages, max_tokens, temperature, &tx, &worker_cancel) {
-                    Ok((finish, gen_tokens, prompt_tokens)) if finish != "cancelled" => {
-                        let _ = tx.send(format!(
-                            "{}\n",
-                            json!({
-                                "model": MODEL_LFM3,
-                                "message": {"role": "assistant", "content": ""},
-                                "done": true,
-                                "done_reason": finish,
-                                "eval_count": gen_tokens,
-                                "prompt_eval_count": prompt_tokens
-                            })
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        let _ = tx.send(format!(
-                            "{}\n",
-                            json!({"error": format!("LFM3 inference failed: {err}"), "done": true})
-                        ));
-                    }
-                }
-            });
-            let stream_guard = CancelDropGuard(cancel_flag);
-            let body_stream = stream::unfold((rx, stream_guard), |(mut rx, guard)| async move {
-                rx.recv()
-                    .await
-                    .map(|chunk| (Ok::<String, Infallible>(chunk), (rx, guard)))
-            });
-            return (
-                [(header::CONTENT_TYPE, "application/x-ndjson")],
-                Body::from_stream(body_stream),
-            )
-                .into_response();
-        }
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            ensure_lfm3_server_running(&model_dir, ctx_win)?;
-            call_lfm3_chat(&messages, tools.as_deref(), structured, max_tokens, temperature)
-        })
-        .await;
-        return match result {
-            Ok(Ok((content, tool_calls, finish, gen_tokens, prompt_tokens))) => {
-                let mut msg = json!({"role": "assistant", "content": content});
-                if let Some(tc) = tool_calls {
-                    msg["tool_calls"] = json!(tc);
-                }
-                let response = json!({
-                    "model": MODEL_LFM3,
-                    "message": msg,
-                    "done": true,
-                    "done_reason": finish,
-                    "eval_count": gen_tokens,
-                    "prompt_eval_count": prompt_tokens
-                });
-                if body.stream {
-                    (
-                        [(header::CONTENT_TYPE, "application/x-ndjson")],
-                        format!("{}\n", response),
-                    )
-                        .into_response()
-                } else {
-                    Json(response).into_response()
-                }
-            }
-            Ok(Err(err)) => {
-                (StatusCode::SERVICE_UNAVAILABLE, format!("LFM3 inference failed: {err}"))
-                    .into_response()
-            }
-            Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "LFM3 inference failed").into_response(),
-        };
-    }
     let swap_state = state.clone();
     let active_model = match tokio::task::spawn_blocking(move || {
         ensure_loaded_model(&swap_state, &requested_model)
@@ -854,23 +619,10 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
             return (StatusCode::SERVICE_UNAVAILABLE, "Model switch failed").into_response();
         }
     };
-    let mut prompt = String::new();
-    for message in &body.messages {
-        prompt.push_str(&format!(
-            "<|im_start|>{}\n{}<|im_end|>\n",
-            message.role, message.content
-        ));
-    }
-    if body.format.is_some() {
-        prompt.push_str("<|im_start|>user\nReturn valid JSON now with keys \"code\" (complete function signature and full body) and \"explanation\" (one concise sentence). Do not output a stub.\n<|im_end|>\n");
-    }
-    if active_model == MODEL_LFM3 {
-        prompt.push_str("<|im_start|>assistant\n<think></think>");
-    } else {
-        prompt.push_str("<|im_start|>assistant\n");
-    }
-    let engine = state.clone();
     let structured = body.format.is_some();
+    let has_tools = body.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let prompt = format_chat_prompt(active_model, &body.messages, body.tools.as_deref(), structured);
+    let engine = state.clone();
     let max_tokens = body
         .options
         .as_ref()
@@ -890,7 +642,7 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
         cancel: Some(cancel_flag.clone()),
     };
 
-    if body.stream && !structured {
+    if body.stream && !structured && !has_tools {
         let (tx, rx) = mpsc::unbounded_channel::<String>();
         let (std_tx, std_rx) = std_mpsc::channel::<String>();
         let forward_tx = tx.clone();
@@ -978,7 +730,16 @@ async fn chat(State(state): State<Arc<AppState>>, Json(body): Json<Chat>) -> Res
                     .into_response();
             }
             let reason = reply.stop_reason;
-            let response = json!({"model": active_model, "message": {"role": "assistant", "content": reply.response}, "done": true, "done_reason": reason, "eval_count": reply.gen_tokens, "prompt_eval_count": reply.prompt_tokens});
+            let (content, tool_calls) = if active_model == MODEL_LFM3 && !structured {
+                parse_lfm3_output(&reply.response)
+            } else {
+                (reply.response, None)
+            };
+            let mut msg = json!({"role": "assistant", "content": content});
+            if let Some(tc) = tool_calls {
+                msg["tool_calls"] = json!(tc);
+            }
+            let response = json!({"model": active_model, "message": msg, "done": true, "done_reason": reason, "eval_count": reply.gen_tokens, "prompt_eval_count": reply.prompt_tokens});
             if body.stream {
                 (
                     [(header::CONTENT_TYPE, "application/x-ndjson")],
@@ -1023,33 +784,15 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|v| v.parse::<u32>().ok());
     let context_window = resolve_context_window(cfg!(target_os = "macos"), env_ctx, detect_total_ram_mib());
-    let (loaded_name, engine) = if active_model == MODEL_LFM3 {
-        let _ = ensure_lfm3_server_running(&model_dir, context_window);
-        let fallback_qwen = model_dir.join(FILE_STANDARD);
-        if fallback_qwen.is_file() {
-            let eng = LlmEngine::new(&ModelConfig {
-                path: Some(fallback_qwen.to_string_lossy().into_owned()),
-                context_window,
-                provider: Some("nanos-llama".into()),
-                api_url: None,
-                api_key: None,
-                model_name: None,
-            })?;
-            (MODEL_STANDARD, Some(eng))
-        } else {
-            (MODEL_LFM3, None)
-        }
-    } else {
-        let eng = LlmEngine::new(&ModelConfig {
-            path: Some(model_path.to_string_lossy().into_owned()),
-            context_window,
-            provider: Some("nanos-llama".into()),
-            api_url: None,
-            api_key: None,
-            model_name: None,
-        })?;
-        (active_model, Some(eng))
-    };
+    let eng = LlmEngine::new(&ModelConfig {
+        path: Some(model_path.to_string_lossy().into_owned()),
+        context_window,
+        provider: Some("nanos-llama".into()),
+        api_url: None,
+        api_key: None,
+        model_name: None,
+    })?;
+    let (loaded_name, engine) = (active_model, Some(eng));
     let mut origins = vec![
         HeaderValue::from_static("http://localhost:3000"),
         HeaderValue::from_static("http://127.0.0.1:3000"),
@@ -1131,5 +874,16 @@ mod tests {
         assert!(is_supported_model_name("lfm3"));
         assert!(is_supported_model_name("qwen2.5-coder:0.5b"));
         assert!(!is_supported_model_name("llama3:8b"));
+    }
+
+    #[test]
+    fn parses_native_lfm3_tool_calls() {
+        let raw = "<think></think><tool_call>\n<function=run_step_input>\n<parameter=input>\nhello\n</parameter>\n</function>\n</tool_call>";
+        let (text, calls) = super::parse_lfm3_output(raw);
+        assert!(text.is_empty());
+        let calls = calls.expect("expected tool call");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "run_step_input");
+        assert_eq!(calls[0]["function"]["arguments"]["input"], "hello");
     }
 }
