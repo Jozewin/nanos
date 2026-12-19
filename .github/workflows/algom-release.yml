@@ -62,6 +62,7 @@ jobs:
       - name: Build Linux ALGO(m) bundle
         env:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+          RUSTFLAGS: "-C target-feature=+sse4.2,+avx,+avx2,+fma,+f16c,+bmi2"
         run: |
           sh algom/linux/build-linux.sh
           tar -C algom/linux/dist/ALGOm -czf ALGOm-linux-x86_64.tar.gz .
@@ -86,6 +87,7 @@ jobs:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
           CARGO_HOME: "C:\\c"
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          RUSTFLAGS: "-C target-feature=+sse4.2,+avx,+avx2,+fma,+f16c,+bmi2"
         run: |
           git config --global core.longpaths true
           ./algom/windows/build-windows.ps1

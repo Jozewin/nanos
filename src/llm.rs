@@ -158,24 +158,15 @@ impl LlmEngine {
                         ctx_params = ctx_params.with_n_batch(batch_cap);
                         ctx_params = ctx_params.with_n_ubatch(batch_cap.min(512));
                     }
-                    // Force Flash Attention on GPU/Metal; leave disabled on CPU so ggml uses standard fast CPU kernels.
-                    if gpu_layers > 0 {
-                        ctx_params = ctx_params.with_flash_attention_policy(1);
-                    } else {
-                        ctx_params = ctx_params.with_flash_attention_policy(0);
-                    }
+                    // Enable Flash Attention + Q8_0 KV cache on both GPU and CPU to halve KV memory bandwidth
+                    // on low-spec DDR3/DDR4 8 GB student laptops (e.g. Intel i5-4460, Ryzen 3, Core 3).
+                    ctx_params = ctx_params.with_flash_attention_policy(1);
                     ctx_params = ctx_params.with_n_threads(n_cpu_threads);
                     ctx_params = ctx_params.with_n_threads_batch(n_cpu_threads_batch);
                     // Disable internal perf timing collection to reduce overhead
                     ctx_params = ctx_params.with_no_perf(true);
-                    // Use Q8_0 KV cache with Flash Attention on GPU/Metal to halve KV memory bandwidth; F16 on CPU.
-                    if gpu_layers > 0 {
-                        ctx_params = ctx_params.with_type_k(KvCacheType::Q8_0);
-                        ctx_params = ctx_params.with_type_v(KvCacheType::Q8_0);
-                    } else {
-                        ctx_params = ctx_params.with_type_k(KvCacheType::F16);
-                        ctx_params = ctx_params.with_type_v(KvCacheType::F16);
-                    }
+                    ctx_params = ctx_params.with_type_k(KvCacheType::Q8_0);
+                    ctx_params = ctx_params.with_type_v(KvCacheType::Q8_0);
 
                     let mut ctx = model
                         .new_context(&backend, ctx_params)
@@ -192,13 +183,11 @@ impl LlmEngine {
                     let mut turns_since_full_reset: u32 = 0;
 
                     info!(
-                        "Background thread: Persistent context created (ctx={}, batch={}, threads={}/{}, flash_attn={}, kv={}).",
+                        "Background thread: Persistent context created (ctx={}, batch={}, threads={}/{}, flash_attn=enabled, kv=Q8_0).",
                         context_window,
                         batch_cap,
                         n_cpu_threads,
-                        n_cpu_threads_batch,
-                        if gpu_layers > 0 { "enabled" } else { "cpu-standard" },
-                        if gpu_layers > 0 { "Q8_0" } else { "F16" }
+                        n_cpu_threads_batch
                     );
 
                     // Touch mmap'd weight tensors once at startup so the first user query skips disk page faults.
