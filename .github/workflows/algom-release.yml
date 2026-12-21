@@ -92,7 +92,40 @@ jobs:
           git config --global core.longpaths true
           ./algom/windows/build-windows.ps1
           Compress-Archive -Path algom/windows/dist/ALGOm/* -DestinationPath ALGOm-windows-x86_64.zip -Force
-      - name: Upload Windows artifact
+      - name: Upload unsigned Windows artifact
+        id: upload-unsigned-windows
+        if: ${{ env.SIGNPATH_ENABLED == 'true' }}
+        env:
+          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && secrets.SIGNPATH_API_TOKEN != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ALGOm-windows-x86_64-unsigned
+          path: ALGOm-windows-x86_64.zip
+      - name: Sign Windows executables with SignPath
+        if: ${{ env.SIGNPATH_ENABLED == 'true' }}
+        env:
+          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && secrets.SIGNPATH_API_TOKEN != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'algom' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-windows
+      - name: Upload Windows artifact (signed)
+        if: ${{ env.SIGNPATH_ENABLED == 'true' }}
+        env:
+          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && secrets.SIGNPATH_API_TOKEN != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ALGOm-windows-x86_64
+          path: signed-windows/ALGOm-windows-x86_64.zip
+      - name: Upload Windows artifact (unsigned until SignPath secrets are configured)
+        if: ${{ env.SIGNPATH_ENABLED != 'true' }}
+        env:
+          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && secrets.SIGNPATH_API_TOKEN != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: ALGOm-windows-x86_64
