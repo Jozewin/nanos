@@ -92,19 +92,27 @@ jobs:
           git config --global core.longpaths true
           ./algom/windows/build-windows.ps1
           Compress-Archive -Path algom/windows/dist/ALGOm/* -DestinationPath ALGOm-windows-x86_64.zip -Force
+      - name: Check SignPath configuration
+        id: signpath
+        shell: pwsh
+        env:
+          HAS_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+        run: |
+          if ($env:HAS_ORG -eq 'true' -and $env:HAS_TOKEN -eq 'true') {
+            "enabled=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "enabled=false" >> $env:GITHUB_OUTPUT
+          }
       - name: Upload unsigned Windows artifact
         id: upload-unsigned-windows
-        if: ${{ env.SIGNPATH_ENABLED == 'true' }}
-        env:
-          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && secrets.SIGNPATH_API_TOKEN != '' }}
+        if: steps.signpath.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ALGOm-windows-x86_64-unsigned
           path: ALGOm-windows-x86_64.zip
       - name: Sign Windows executables with SignPath
-        if: ${{ env.SIGNPATH_ENABLED == 'true' }}
-        env:
-          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && secrets.SIGNPATH_API_TOKEN != '' }}
+        if: steps.signpath.outputs.enabled == 'true'
         uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -115,17 +123,13 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: signed-windows
       - name: Upload Windows artifact (signed)
-        if: ${{ env.SIGNPATH_ENABLED == 'true' }}
-        env:
-          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && secrets.SIGNPATH_API_TOKEN != '' }}
+        if: steps.signpath.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ALGOm-windows-x86_64
           path: signed-windows/ALGOm-windows-x86_64.zip
       - name: Upload Windows artifact (unsigned until SignPath secrets are configured)
-        if: ${{ env.SIGNPATH_ENABLED != 'true' }}
-        env:
-          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && secrets.SIGNPATH_API_TOKEN != '' }}
+        if: steps.signpath.outputs.enabled != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ALGOm-windows-x86_64
