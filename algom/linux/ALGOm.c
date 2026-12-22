@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "download_progress.h"
+#include "stale_partials.h"
 
 static const char *MODEL_NAME = "LFM3-1.7B-QAD-Q4_0.gguf";
 static const char *MODEL_URL =
@@ -165,7 +166,10 @@ static void post_ui_update(
 
 static gpointer check_model_thread(gpointer data) {
     AlgoController *ctrl = (AlgoController *)data;
+    char dir[1024];
     char path[1200];
+    get_model_directory(dir, sizeof(dir));
+    remove_stale_partials(dir);
     get_model_path(path, sizeof(path));
     if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
         post_ui_update(
