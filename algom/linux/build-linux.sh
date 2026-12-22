@@ -15,6 +15,11 @@ if ! pkg-config --exists gtk+-3.0 libcurl; then
   exit 1
 fi
 
+progress_test=$(mktemp)
+cc -Wall -Wextra "$script_dir/download_progress_test.c" -o "$progress_test"
+"$progress_test"
+rm -f "$progress_test"
+
 cargo build --release --manifest-path "$bridge_dir/Cargo.toml"
 cargo_target=${CARGO_TARGET_DIR:-"$bridge_dir/target"}
 

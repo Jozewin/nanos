@@ -17,6 +17,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "download_progress.h"
+
 static const char *MODEL_NAME = "LFM3-1.7B-QAD-Q4_0.gguf";
 static const char *MODEL_URL =
     "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/"
@@ -204,6 +206,7 @@ static void check_model(AlgoController *ctrl) {
 typedef struct {
     AlgoController *ctrl;
     FILE *fp;
+    CURL *curl;
     double last_percent;
 } DownloadProgress;
 
@@ -218,14 +221,13 @@ static int progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl
     (void)ulnow;
     DownloadProgress *dp = (DownloadProgress *)clientp;
     if (g_atomic_int_get(&dp->ctrl->cancel_download)) return 1;
-    if (dltotal > 0) {
-        double pct = ((double)dlnow * 100.0) / (double)dltotal;
-        if (pct - dp->last_percent >= 1.0 || dlnow == dltotal) {
-            dp->last_percent = pct;
-            char detail[64];
-            g_snprintf(detail, sizeof(detail), "Downloaded %.0f%%", pct);
-            post_ui_update(dp->ctrl, NULL, detail, pct / 100.0, true, false, true, false);
-        }
+    long http_code = 0;
+    curl_easy_getinfo(dp->curl, CURLINFO_RESPONSE_CODE, &http_code);
+    double pct = download_progress_percent(http_code, dltotal, dlnow, &dp->last_percent);
+    if (pct >= 0.0) {
+        char detail[64];
+        g_snprintf(detail, sizeof(detail), "Downloaded %.0f%%", pct);
+        post_ui_update(dp->ctrl, NULL, detail, pct / 100.0, true, false, true, false);
     }
     return 0;
 }
@@ -260,7 +262,7 @@ static gpointer download_model_thread(gpointer data) {
         return NULL;
     }
 
-    DownloadProgress dp = { .ctrl = ctrl, .fp = fp, .last_percent = -1.0 };
+    DownloadProgress dp = { .ctrl = ctrl, .fp = fp, .curl = curl, .last_percent = -1.0 };
     curl_easy_setopt(curl, CURLOPT_URL, MODEL_URL);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
