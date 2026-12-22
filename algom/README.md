@@ -21,7 +21,7 @@ All three desktop runners use the ALGO logo from `experimental/nanos-bridge/asse
 - **macOS (`macos/build-macos.sh`):**
   `sh experimental/nanos-bridge/macos/build-macos.sh` -> builds `experimental/nanos-bridge/macos/dist/ALGOm.app` (Cocoa + `ALGOm.icns`).
 - **Linux (`linux/build-linux.sh`):**
-  Requires `gtk+-3.0`, `libcurl`, and `pkg-config` (e.g. `sudo apt install build-essential pkg-config libgtk-3-dev libcurl4-openssl-dev`). Run `sh experimental/nanos-bridge/linux/build-linux.sh` -> builds `experimental/nanos-bridge/linux/dist/ALGOm/ALGOm` + `ALGOm.desktop` + `ALGOm.png`.
+  Requires `gtk+-3.0`, `libcurl`, and `pkg-config` (e.g. `sudo apt install build-essential pkg-config libgtk-3-dev libcurl4-openssl-dev`). Run `sh experimental/nanos-bridge/linux/build-linux.sh` -> builds `experimental/nanos-bridge/linux/dist/ALGOm/ALGOm` + `ALGOm.png`.
 - **Windows (`windows/build-windows.ps1`):**
   Requires MSVC (`cl.exe` + `rc.exe`) or MinGW (`gcc.exe` + `windres.exe`). Run `powershell -ExecutionPolicy Bypass -File experimental/nanos-bridge/windows/build-windows.ps1` -> builds `experimental/nanos-bridge/windows/dist/ALGOm/ALGOm.exe` with embedded `ALGOm.ico`.
 

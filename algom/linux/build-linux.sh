@@ -36,15 +36,4 @@ cc -O2 -Wall -Wextra \
   -o "$out_dir/ALGOm"
 chmod 755 "$out_dir/ALGOm"
 
-cat > "$out_dir/ALGOm.desktop" <<DESKTOP
-[Desktop Entry]
-Type=Application
-Name=ALGO(m)
-Comment=Your local AI model runner for ALGO(n)
-Exec=$out_dir/ALGOm
-Icon=$out_dir/ALGOm.png
-Terminal=false
-Categories=Development;Education;
-DESKTOP
-
 printf 'Built %s/ALGOm\n' "$out_dir"
